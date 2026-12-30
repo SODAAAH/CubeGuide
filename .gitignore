@@ -22,3 +22,20 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+
+# Phase 2 ML datasets, caches, checkpoints, backups, and local training runs
+ml/raw_downloads/
+ml/data/
+ml/checkpoints/
+ml/runs/
+ml/artifacts/
+ml/dataset_manifest.csv
+ml/exports/*.keras
+ml/exports/*.h5
+ml/exports/*.savedmodel/
+ml/**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# Raw UI-audit dumps (curated gallery lives in screenshots/)
+/artifacts/

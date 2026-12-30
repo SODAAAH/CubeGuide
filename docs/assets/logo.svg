@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="CubeGuide logo">
+  <rect width="128" height="128" rx="28" fill="#0B0F17"/>
+  <rect x="3" y="3" width="122" height="122" rx="25" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <g stroke="#0B0F17" stroke-width="2.4" stroke-linejoin="round">
+    <!-- Top face (U) — 3x3 isometric grid -->
+    <polygon points="64,19 78,27 64,35 50,27" fill="#F8FAFC"/>
+    <polygon points="78,27 92,35 78,43 64,35" fill="#FACC15"/>
+    <polygon points="92,35 106,43 92,51 78,43" fill="#F8FAFC"/>
+    <polygon points="50,27 64,35 50,43 36,35" fill="#38BDF8"/>
+    <polygon points="64,35 78,43 64,51 50,43" fill="#F8FAFC"/>
+    <polygon points="78,43 92,51 78,59 64,51" fill="#F8FAFC"/>
+    <polygon points="36,35 50,43 36,51 22,43" fill="#F8FAFC"/>
+    <polygon points="50,43 64,51 50,59 36,51" fill="#FACC15"/>
+    <polygon points="64,51 78,59 64,67 50,59" fill="#2DD4BF"/>
+
+    <!-- Left face (F) — 3x3 isometric grid -->
+    <polygon points="22,43 36,51 36,67 22,59" fill="#22C55E"/>
+    <polygon points="36,51 50,59 50,75 36,67" fill="#3B82F6"/>
+    <polygon points="50,59 64,67 64,83 50,75" fill="#22C55E"/>
+    <polygon points="22,59 36,67 36,83 22,75" fill="#F97316"/>
+    <polygon points="36,67 50,75 50,91 36,83" fill="#22C55E"/>
+    <polygon points="50,75 64,83 64,99 50,91" fill="#F8FAFC"/>
+    <polygon points="22,75 36,83 36,99 22,91" fill="#22C55E"/>
+    <polygon points="36,83 50,91 50,107 36,99" fill="#EF4444"/>
+    <polygon points="50,91 64,99 64,115 50,107" fill="#22C55E"/>
+
+    <!-- Right face (R) — 3x3 isometric grid -->
+    <polygon points="64,67 78,59 78,75 64,83" fill="#EF4444"/>
+    <polygon points="78,59 92,51 92,67 78,75" fill="#F97316"/>
+    <polygon points="92,51 106,43 106,59 92,67" fill="#EF4444"/>
+    <polygon points="64,83 78,75 78,91 64,99" fill="#3B82F6"/>
+    <polygon points="78,75 92,67 92,83 78,91" fill="#EF4444"/>
+    <polygon points="92,67 106,59 106,75 92,83" fill="#FACC15"/>
+    <polygon points="64,99 78,91 78,107 64,115" fill="#EF4444"/>
+    <polygon points="78,91 92,83 92,99 78,107" fill="#EF4444"/>
+    <polygon points="92,83 106,75 106,91 92,99" fill="#22C55E"/>
+  </g>
+</svg>
