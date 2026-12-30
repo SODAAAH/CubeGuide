@@ -17,6 +17,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeState
+import com.cubeguide.app.model.Face
+import com.cubeguide.app.model.WholeCubeRotationStep
 import kotlin.math.hypot
 
 /**
@@ -33,12 +35,20 @@ fun InteractiveCube3D(
     selectedStickerIndex: Int? = null,
     showColorblindGlyphs: Boolean = false,
     animatedMove: CubeMove? = null,
+    animatedWholeCubeRotation: WholeCubeRotationStep? = null,
+    highlightTargetFace: Face? = null,
+    highlightFrontAndTopCenters: Boolean = false,
+    isCorrectionMove: Boolean = false,
+    slowMotion: Boolean = false,
+    replayNonce: Int = 0,
     animationPaused: Boolean = false,
     ambientAutoSpin: Boolean = false,
     emeraldCelebrationHalo: Boolean = false,
     interactive: Boolean = true,
     targetViewportFill: Float = 0.56f,
+    zOrderOnTop: Boolean = false,
     focusStickerTrigger: Pair<Int, Int>? = null, // (nonce, stickerIndex)
+    viewAnglesTrigger: Pair<Int, Pair<Float, Float>>? = null, // (nonce, yaw to pitch)
     backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f),
     onStickerTapped: ((Int) -> Unit)? = null
 ) {
@@ -64,14 +74,43 @@ fun InteractiveCube3D(
 
     var glViewRef = remember { arrayOfNulls<GLSurfaceView>(1) }
 
-    LaunchedEffect(cubeState, lowConfidenceIndices, selectedStickerIndex, showColorblindGlyphs, animatedMove, animationPaused, reduceMotion) {
+    LaunchedEffect(
+        cubeState,
+        lowConfidenceIndices,
+        selectedStickerIndex,
+        showColorblindGlyphs,
+        animatedMove,
+        animatedWholeCubeRotation,
+        highlightTargetFace,
+        highlightFrontAndTopCenters,
+        isCorrectionMove,
+        slowMotion,
+        animationPaused,
+        reduceMotion
+    ) {
         renderer.cubeState = cubeState
         renderer.lowConfidenceIndices = lowConfidenceIndices
         renderer.selectedStickerIndex = selectedStickerIndex
         renderer.showColorblindGlyphs = showColorblindGlyphs
         renderer.animatedMove = animatedMove
+        renderer.animatedWholeCubeRotation = animatedWholeCubeRotation
+        renderer.highlightTargetFace = highlightTargetFace
+        renderer.highlightFrontAndTopCenters = highlightFrontAndTopCenters
+        renderer.isCorrectionMove = isCorrectionMove
+        renderer.slowMotion = slowMotion
         renderer.animationPaused = animationPaused
         renderer.reduceMotion = reduceMotion
+    }
+
+    LaunchedEffect(replayNonce) {
+        if (replayNonce > 0) {
+            renderer.replayAnimation()
+        }
+    }
+
+    LaunchedEffect(viewAnglesTrigger) {
+        val angles = viewAnglesTrigger?.second ?: return@LaunchedEffect
+        renderer.setTargetViewAngles(angles.first, angles.second)
     }
 
     LaunchedEffect(focusStickerTrigger) {
@@ -101,6 +140,9 @@ fun InteractiveCube3D(
             GLSurfaceView(ctx).apply {
                 setEGLContextClientVersion(3)
                 setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+                if (zOrderOnTop) {
+                    setZOrderOnTop(true)
+                }
                 setRenderer(renderer)
                 renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
 
@@ -161,6 +203,7 @@ fun InteractiveCube3D(
 fun ArArrowOverlayView(
     renderer: CurvedArrowOverlayRenderer,
     currentViewMove: CubeMove?,
+    currentWholeCubeRotation: WholeCubeRotationStep? = null,
     isCorrectionMove: Boolean,
     isPaused: Boolean,
     modifier: Modifier = Modifier
@@ -178,8 +221,9 @@ fun ArArrowOverlayView(
 
     var glViewRef = remember { arrayOfNulls<GLSurfaceView>(1) }
 
-    LaunchedEffect(currentViewMove, isCorrectionMove, isPaused, reduceMotion) {
+    LaunchedEffect(currentViewMove, currentWholeCubeRotation, isCorrectionMove, isPaused, reduceMotion) {
         renderer.currentViewMove = currentViewMove
+        renderer.currentWholeCubeRotation = currentWholeCubeRotation
         renderer.isCorrectionMove = isCorrectionMove
         renderer.isPaused = isPaused
         renderer.reduceMotion = reduceMotion

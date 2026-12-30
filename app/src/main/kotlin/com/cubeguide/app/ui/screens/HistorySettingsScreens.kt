@@ -346,7 +346,7 @@ fun LearnScreen(onBack: () -> Unit) {
 
             SettingsSectionCard(title = "Best Scanning Practices") {
                 GuideItem("Bright, even lighting", "Avoid harsh overhead lamps that cast bright white glare spots on glossy tiles.")
-                GuideItem("Keep center orientation consistent", "Follow the on-screen rotation cues (Front → Right → Back → Left → Up → Down) so all 6 faces stitch accurately.")
+                GuideItem("Scan faces in any order", "Show any side of the cube anywhere in the camera view — CubeGuide recognizes each face by its center color, skips duplicates automatically, and reconstructs the 3D orientation.")
                 GuideItem("Quick sticker fixes", "If warm room lighting makes red and orange look similar, tap the amber-highlighted tile on the 3D verification cube before solving.")
             }
 

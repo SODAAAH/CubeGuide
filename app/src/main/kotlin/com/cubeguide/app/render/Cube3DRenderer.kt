@@ -12,6 +12,8 @@ import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.Face
+import com.cubeguide.app.model.UnifiedMoveInstruction
+import com.cubeguide.app.model.WholeCubeRotationStep
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -97,6 +99,11 @@ class Cube3DRenderer(
     @Volatile var selectedStickerIndex: Int? = null
     @Volatile var showColorblindGlyphs: Boolean = false
     @Volatile var animatedMove: CubeMove? = null
+    @Volatile var animatedWholeCubeRotation: WholeCubeRotationStep? = null
+    @Volatile var highlightTargetFace: Face? = null
+    @Volatile var highlightFrontAndTopCenters: Boolean = false
+    @Volatile var isCorrectionMove: Boolean = false
+    @Volatile var slowMotion: Boolean = false
     @Volatile var animationPaused: Boolean = false
     @Volatile var reduceMotion: Boolean = false
 
@@ -105,6 +112,7 @@ class Cube3DRenderer(
     @Volatile var pitchDeg: Float = 24f
     @Volatile private var targetYawDeg: Float? = null
     @Volatile private var targetPitchDeg: Float? = null
+    @Volatile private var animPhaseSec: Float = 0f
 
     private var viewportWidth = 1
     private var viewportHeight = 1
@@ -135,6 +143,23 @@ class Cube3DRenderer(
     private var quadVertexBuffer: FloatBuffer? = null
     private var glyphTextureId = 0
 
+    // In-scene 3D directional arrow resources (reusing CurvedArrowOverlayRenderer shaders & mesh!)
+    private var arrowProgram = 0
+    private var uArrowMvpLoc = 0
+    private var uArrowColorLoc = 0
+    private var uArrowOpacityLoc = 0
+    private var uArrowSweepLoc = 0
+    private var uArrowIsOutlineLoc = 0
+    private var quarterArrowBuf: FloatBuffer? = null
+    private var quarterArrowCount = 0
+    private var halfArrowBuf: FloatBuffer? = null
+    private var halfArrowCount = 0
+    private var wholeCubeArrowBuf: FloatBuffer? = null
+    private var wholeCubeArrowCount = 0
+    private val arrowTransform = FloatArray(16)
+    private val arrowOutlineMat = FloatArray(16)
+    private val wholeCubeModelMat = FloatArray(16)
+
     private var startTimeNs = System.nanoTime()
     private var lastFrameNs = System.nanoTime()
 
@@ -143,6 +168,15 @@ class Cube3DRenderer(
         targetPitchDeg = null
         yawDeg = (yawDeg + deltaYaw) % 360f
         pitchDeg = (pitchDeg + deltaPitch).coerceIn(-78f, 78f)
+    }
+
+    fun setTargetViewAngles(yaw: Float, pitch: Float) {
+        targetYawDeg = yaw
+        targetPitchDeg = pitch.coerceIn(-78f, 78f)
+    }
+
+    fun replayAnimation() {
+        animPhaseSec = 0f
     }
 
     /**
@@ -276,6 +310,41 @@ class Cube3DRenderer(
         boxVertexBuffer = buildUnitBoxBuffer(0.475f)
         quadVertexBuffer = buildStickerQuadBuffer(0.405f)
         glyphTextureId = buildColorblindGlyphAtlasTexture()
+
+        arrowProgram = compileProgram(CurvedArrowOverlayRenderer.ARROW_VS, CurvedArrowOverlayRenderer.ARROW_FS)
+        uArrowMvpLoc = GLES30.glGetUniformLocation(arrowProgram, "uMVP")
+        uArrowColorLoc = GLES30.glGetUniformLocation(arrowProgram, "uColor")
+        uArrowOpacityLoc = GLES30.glGetUniformLocation(arrowProgram, "uOpacity")
+        uArrowSweepLoc = GLES30.glGetUniformLocation(arrowProgram, "uSweepPhase")
+        uArrowIsOutlineLoc = GLES30.glGetUniformLocation(arrowProgram, "uIsOutline")
+
+        val (qBuf, qCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 1.92f,
+            ribbonHalfWidth = 0.25f,
+            sweepDeg = 132f,
+            doubleHead = false
+        )
+        quarterArrowBuf = qBuf
+        quarterArrowCount = qCnt
+
+        val (hBuf, hCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 1.96f,
+            ribbonHalfWidth = 0.26f,
+            sweepDeg = 195f,
+            doubleHead = true
+        )
+        halfArrowBuf = hBuf
+        halfArrowCount = hCnt
+
+        val (wBuf, wCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 2.26f,
+            ribbonHalfWidth = 0.28f,
+            sweepDeg = 165f,
+            doubleHead = false
+        )
+        wholeCubeArrowBuf = wBuf
+        wholeCubeArrowCount = wCnt
+
         startTimeNs = System.nanoTime()
         lastFrameNs = startTimeNs
     }
@@ -347,22 +416,37 @@ class Cube3DRenderer(
         Matrix.rotateM(modelMatrix, 0, pitchDeg, 1f, 0f, 0f)
         Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
 
-        // Compute optional active move animation matrix (1.25s smooth cycle)
+        // Advance smooth move/whole-cube animation phase (supports Pause, Replay, and 0.45x Slow-Mo!)
         val move = animatedMove
-        val animAngleDeg = if (move != null && !reduceMotion) {
-            val cycle = if (animationPaused) 0.45f else (elapsedSec % 1.45f) / 1.45f
-            val t = when {
-                cycle < 0.15f -> 0f
-                cycle < 0.75f -> smoothStep((cycle - 0.15f) / 0.60f)
-                else -> 1f
-            }
-            val totalAngle = when (move.quarterTurns) {
-                1 -> -90f
-                2 -> -180f
-                3 -> 90f
-                else -> 0f
-            }
-            totalAngle * t
+        val wholeRot = animatedWholeCubeRotation
+        val baseCycleSec = when {
+            wholeRot != null -> 2.1f
+            move?.isHalfTurn == true -> 1.85f
+            else -> 1.55f
+        }
+        val cycleSec = if (slowMotion) baseCycleSec * 2.1f else baseCycleSec
+        if (!animationPaused && !reduceMotion && (move != null || wholeRot != null)) {
+            animPhaseSec = (animPhaseSec + dt) % cycleSec
+        }
+        val cycle = (animPhaseSec / cycleSec).coerceIn(0f, 1f)
+        val easedT = when {
+            reduceMotion -> 0f
+            cycle < 0.16f -> 0f
+            cycle < 0.74f -> smoothStep((cycle - 0.16f) / 0.58f)
+            else -> 1f
+        }
+
+        // Apply optional whole-cube rigid rotation to ALL 27 cubies together
+        if (wholeRot != null && abs(easedT) > 0.005f) {
+            val (wax, way, waz) = wholeRot.glAxisVector
+            Matrix.setRotateM(moveRotMatrix, 0, wholeRot.glRotationAngleDeg * easedT, wax, way, waz)
+            Matrix.multiplyMM(wholeCubeModelMat, 0, modelMatrix, 0, moveRotMatrix, 0)
+        } else {
+            System.arraycopy(modelMatrix, 0, wholeCubeModelMat, 0, 16)
+        }
+
+        val animAngleDeg = if (move != null && wholeRot == null && !reduceMotion) {
+            UnifiedMoveInstruction.arrowKinematicsFor(move).layerSweepAngleDeg * easedT
         } else {
             0f
         }
@@ -371,6 +455,7 @@ class Cube3DRenderer(
         val lowConf = lowConfidenceIndices
         val selected = selectedStickerIndex
         val useGlyphs = showColorblindGlyphs
+        val activeFace = highlightTargetFace ?: move?.face
 
         // Draw all 27 cubies (26 outer + core)
         for (cx in -1..1) {
@@ -378,15 +463,15 @@ class Cube3DRenderer(
                 for (cz in -1..1) {
                     if (cx == 0 && cy == 0 && cz == 0) continue
 
-                    // Apply layer rotation if cubie belongs to animated move's layer
+                    // Apply single-layer rotation ONLY when demonstrating a face turn (never whole-cube rotation!)
                     Matrix.setIdentityM(cubieModelMatrix, 0)
-                    if (move != null && isCubieInFace(cx, cy, cz, move.face) && abs(animAngleDeg) > 0.01f) {
-                        val (ax, ay, az) = faceRotationAxis(move.face)
+                    if (move != null && wholeRot == null && isCubieInFace(cx, cy, cz, move.face) && abs(animAngleDeg) > 0.01f) {
+                        val (ax, ay, az) = UnifiedMoveInstruction.outwardNormalFor(move.face)
                         Matrix.setRotateM(moveRotMatrix, 0, animAngleDeg, ax, ay, az)
-                        Matrix.multiplyMM(scratchMatrix, 0, modelMatrix, 0, moveRotMatrix, 0)
+                        Matrix.multiplyMM(scratchMatrix, 0, wholeCubeModelMat, 0, moveRotMatrix, 0)
                         Matrix.translateM(cubieModelMatrix, 0, scratchMatrix, 0, cx.toFloat(), cy.toFloat(), cz.toFloat())
                     } else {
-                        Matrix.translateM(cubieModelMatrix, 0, modelMatrix, 0, cx.toFloat(), cy.toFloat(), cz.toFloat())
+                        Matrix.translateM(cubieModelMatrix, 0, wholeCubeModelMat, 0, cx.toFloat(), cy.toFloat(), cz.toFloat())
                     }
 
                     // 1. Draw dark graphite cubie plastic body
@@ -402,15 +487,77 @@ class Cube3DRenderer(
                     )
 
                     // 2. Draw stickers on exposed outer faces of this cubie
-                    if (cy == 1) drawSticker(Face.U, cz + 1, cx + 1, state, lowConf, selected, useGlyphs, cubieModelMatrix, 0f, 0.482f, 0f, -90f, 1f, 0f, 0f)
-                    if (cy == -1) drawSticker(Face.D, 1 - cz, cx + 1, state, lowConf, selected, useGlyphs, cubieModelMatrix, 0f, -0.482f, 0f, 90f, 1f, 0f, 0f)
-                    if (cz == 1) drawSticker(Face.F, 1 - cy, cx + 1, state, lowConf, selected, useGlyphs, cubieModelMatrix, 0f, 0f, 0.482f, 0f, 0f, 1f, 0f)
-                    if (cz == -1) drawSticker(Face.B, 1 - cy, 1 - cx, state, lowConf, selected, useGlyphs, cubieModelMatrix, 0f, 0f, -0.482f, 180f, 0f, 1f, 0f)
-                    if (cx == 1) drawSticker(Face.R, 1 - cy, 1 - cz, state, lowConf, selected, useGlyphs, cubieModelMatrix, 0.482f, 0f, 0f, 90f, 0f, 1f, 0f)
-                    if (cx == -1) drawSticker(Face.L, 1 - cy, cz + 1, state, lowConf, selected, useGlyphs, cubieModelMatrix, -0.482f, 0f, 0f, -90f, 0f, 1f, 0f)
+                    if (cy == 1) drawSticker(Face.U, cz + 1, cx + 1, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, 0f, 0.482f, 0f, -90f, 1f, 0f, 0f)
+                    if (cy == -1) drawSticker(Face.D, 1 - cz, cx + 1, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, 0f, -0.482f, 0f, 90f, 1f, 0f, 0f)
+                    if (cz == 1) drawSticker(Face.F, 1 - cy, cx + 1, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, 0f, 0f, 0.482f, 0f, 0f, 1f, 0f)
+                    if (cz == -1) drawSticker(Face.B, 1 - cy, 1 - cx, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, 0f, 0f, -0.482f, 180f, 0f, 1f, 0f)
+                    if (cx == 1) drawSticker(Face.R, 1 - cy, 1 - cz, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, 0.482f, 0f, 0f, 90f, 0f, 1f, 0f)
+                    if (cx == -1) drawSticker(Face.L, 1 - cy, cz + 1, state, lowConf, selected, activeFace, useGlyphs, cubieModelMatrix, -0.482f, 0f, 0f, -90f, 0f, 1f, 0f)
                 }
             }
         }
+
+        // Draw in-scene 3D directional curved arrow around the active layer OR entire cube!
+        if (wholeRot != null && wholeCubeArrowBuf != null) {
+            CurvedArrowOverlayRenderer.buildWholeCubeArrowTransform(wholeRot, arrowTransform)
+            drawInScene3DArrow(
+                transform = arrowTransform,
+                buf = wholeCubeArrowBuf!!,
+                count = wholeCubeArrowCount,
+                sweepPhase = cycle,
+                r = 0.176f, g = 0.831f, b = 0.749f // Emerald-Cyan for whole-cube rotation
+            )
+        } else if (move != null && quarterArrowBuf != null && halfArrowBuf != null) {
+            CurvedArrowOverlayRenderer.buildLayerArrowTransform(move, layerOffset = 1.02f, out = arrowTransform)
+            val (cr, cg, cb) = if (isCorrectionMove) {
+                Triple(0.961f, 0.620f, 0.043f)
+            } else {
+                Triple(0.220f, 0.741f, 0.973f)
+            }
+            val buf = if (move.isHalfTurn) halfArrowBuf!! else quarterArrowBuf!!
+            val cnt = if (move.isHalfTurn) halfArrowCount else quarterArrowCount
+            drawInScene3DArrow(arrowTransform, buf, cnt, sweepPhase = cycle, r = cr, g = cg, b = cb)
+        }
+    }
+
+    private fun drawInScene3DArrow(
+        transform: FloatArray,
+        buf: FloatBuffer,
+        count: Int,
+        sweepPhase: Float,
+        r: Float,
+        g: Float,
+        b: Float
+    ) {
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDepthMask(false)
+        GLES30.glDisable(GLES30.GL_CULL_FACE)
+        GLES30.glUseProgram(arrowProgram)
+        GLES30.glUniform1f(uArrowOpacityLoc, 1.0f)
+        GLES30.glUniform1f(uArrowSweepLoc, sweepPhase)
+
+        // Contrast outline
+        Matrix.scaleM(arrowOutlineMat, 0, transform, 0, 1.04f, 1.04f, 1.18f)
+        Matrix.multiplyMM(scratchMatrix, 0, modelMatrix, 0, arrowOutlineMat, 0)
+        Matrix.multiplyMM(cubieModelMatrix, 0, viewMatrix, 0, scratchMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, cubieModelMatrix, 0)
+        GLES30.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
+        GLES30.glUniform3f(uArrowColorLoc, 0.039f, 0.051f, 0.071f)
+        GLES30.glUniform1i(uArrowIsOutlineLoc, 1)
+        CurvedArrowOverlayRenderer.drawArrowBuffer(buf, count)
+
+        // Luminous body
+        Matrix.multiplyMM(scratchMatrix, 0, modelMatrix, 0, transform, 0)
+        Matrix.multiplyMM(cubieModelMatrix, 0, viewMatrix, 0, scratchMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, cubieModelMatrix, 0)
+        GLES30.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
+        GLES30.glUniform3f(uArrowColorLoc, r, g, b)
+        GLES30.glUniform1i(uArrowIsOutlineLoc, 0)
+        CurvedArrowOverlayRenderer.drawArrowBuffer(buf, count)
+
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_CULL_FACE)
     }
 
     private fun drawSticker(
@@ -420,6 +567,7 @@ class Cube3DRenderer(
         state: CubeState,
         lowConf: Set<Int>,
         selected: Int?,
+        activeTurnFace: Face?,
         useGlyphs: Boolean,
         cubieMatrix: FloatArray,
         tx: Float, ty: Float, tz: Float,
@@ -435,6 +583,9 @@ class Cube3DRenderer(
         val highlightMode = when {
             selected == stickerIdx -> 2 // Electric cyan selected ring
             stickerIdx in lowConf -> 1  // Pulsing amber low-confidence ring
+            highlightFrontAndTopCenters && stickerIdx == Face.F.centerIndex -> 2 // Cyan Front center anchor
+            highlightFrontAndTopCenters && stickerIdx == Face.U.centerIndex -> 4 // Emerald Top center anchor
+            activeTurnFace == face -> 3 // Target turning face highlight!
             else -> 0
         }
         drawGeometry(
@@ -700,13 +851,24 @@ class Cube3DRenderer(
                     col = mix(col, glyphInk, mask * 0.92);
                 }
 
-                // Highlight borders: 1 = pulsing amber low-confidence, 2 = electric cyan selected
+                // Highlight borders:
+                // 1 = pulsing amber low-confidence, 2 = electric cyan selected/front anchor,
+                // 3 = target turning face luminous rim, 4 = emerald top center anchor
                 float edge = max(p.x, p.y);
                 if (uHighlightMode == 1 && edge > 0.78) {
                     float pulse = 0.55 + 0.45 * sin(uTime * 5.2);
                     col = mix(col, vec3(0.961, 0.620, 0.043), 0.85 * pulse);
                 } else if (uHighlightMode == 2 && edge > 0.74) {
                     col = vec3(0.220, 0.741, 0.973);
+                } else if (uHighlightMode == 3) {
+                    float pulse = 0.65 + 0.35 * sin(uTime * 4.0);
+                    if (edge > 0.80) {
+                        col = mix(col, vec3(0.220, 0.741, 0.973), 0.82 * pulse);
+                    } else {
+                        col = mix(col, vec3(0.220, 0.741, 0.973), 0.09 * pulse);
+                    }
+                } else if (uHighlightMode == 4 && edge > 0.72) {
+                    col = vec3(0.133, 0.773, 0.369);
                 }
 
                 fragColor = vec4(col, 1.0);

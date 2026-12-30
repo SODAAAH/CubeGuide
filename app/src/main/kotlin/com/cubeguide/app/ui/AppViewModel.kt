@@ -12,21 +12,27 @@ import com.cubeguide.app.model.CubeOrientation
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.CubeValidator
 import com.cubeguide.app.model.Face
+import com.cubeguide.app.model.UnifiedMoveInstruction
 import com.cubeguide.app.model.ValidationResult
 import com.cubeguide.app.solver.OptimalityStatus
 import com.cubeguide.app.solver.SolveMode
 import com.cubeguide.app.solver.SolveOutcome
 import com.cubeguide.app.solver.SolveProgress
 import com.cubeguide.app.system.ThermalStateSnapshot
+import com.cubeguide.app.vision.camera.NormPoint
 import com.cubeguide.app.vision.color.CalibratedColorProfile
 import com.cubeguide.app.vision.color.FaceLabObservation
 import com.cubeguide.app.vision.color.GlobalColorResolver
+import com.cubeguide.app.vision.tracking.CubeStateReconstructor
 import com.cubeguide.app.vision.tracking.MoveVerificationMachine
+import com.cubeguide.app.vision.tracking.ObservedFaceAdjacency
+import com.cubeguide.app.vision.tracking.RegisteredFaceRecord
 import com.cubeguide.app.vision.tracking.ScanFrameFeedback
 import com.cubeguide.app.vision.tracking.TrackedCubePose
 import com.cubeguide.app.vision.tracking.TrackingStatus
 import com.cubeguide.app.vision.tracking.VerificationSnapshot
 import com.cubeguide.app.vision.tracking.VerificationState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +43,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppScreen {
     HOME,
@@ -51,17 +58,18 @@ enum class AppScreen {
 }
 
 data class ScannerUiState(
-    val stepIndex: Int = 0, // 0..5 into Face.SCAN_ORDER
-    val singleRescanFace: Face? = null,
-    val capturedFaces: Map<Face, FaceLabObservation> = emptyMap(),
+    val registeredFaces: Map<Int, RegisteredFaceRecord> = emptyMap(),
+    val observedAdjacencies: List<ObservedFaceAdjacency> = emptyList(),
+    val rescanningSlotId: Int? = null,
+    val lastReconstructionSlotMap: Map<Face, Int> = emptyMap(),
+    val isReconstructing: Boolean = false,
     val liveFeedback: ScanFrameFeedback? = null,
     val manualCaptureError: String? = null,
     val torchEnabled: Boolean = false,
     val aeAwbLocked: Boolean = false,
     val cameraHardwareLevel: String = "CHECKING"
 ) {
-    val activeFace: Face get() = singleRescanFace ?: Face.SCAN_ORDER[stepIndex.coerceIn(0, 5)]
-    val capturedCount: Int get() = capturedFaces.size
+    val capturedCount: Int get() = registeredFaces.size
 }
 
 data class VerificationUiState(
@@ -106,7 +114,12 @@ data class ArSolvingUiState(
     val solveComputeMs: Long = 0L,
     val elapsedMs: Long = 0L,
     val showWrongMoveCorrectionArrow: Boolean = false,
-    val miniCubeExpanded: Boolean = false
+    val miniCubeExpanded: Boolean = false,
+    val trackedQuadPreviewNorm: List<NormPoint>? = null,
+    val lastOrientationMatchScore: Int = 0,
+    val showOrientationAssistant: Boolean = false,
+    val orientationAssistantDismissedManually: Boolean = false,
+    val showObservedWrongCube: Boolean = false
 ) {
     val currentCanonicalState: CubeState
         get() = stepStates.getOrElse(currentStepIndex) { initialState }
@@ -126,7 +139,28 @@ data class ArSolvingUiState(
                 }
         }
 
+    val activeInstruction: UnifiedMoveInstruction
+        get() = UnifiedMoveInstruction.buildForMove(
+            canonicalState = currentCanonicalState,
+            canonicalMove = currentCanonicalMove,
+            activeOrientation = verification.activeOrientation,
+            stepIndex = currentStepIndex,
+            totalSteps = totalSteps,
+            overrideViewMove = displayedViewMove,
+            isCorrection = showWrongMoveCorrectionArrow && verification.undoCorrectionMove != null
+        )
+
+    val orientationCorrectionInstruction: UnifiedMoveInstruction
+        get() = UnifiedMoveInstruction.buildOrientationCorrection(
+            canonicalState = currentCanonicalState,
+            currentOrientation = verification.activeOrientation,
+            targetOrientation = verification.activeOrientation,
+            stepIndex = currentStepIndex,
+            totalSteps = totalSteps
+        )
+
     val totalSteps: Int get() = moves.size
+    val completedSteps: Int get() = currentStepIndex.coerceIn(0, moves.size)
     val remainingSteps: Int get() = (moves.size - currentStepIndex).coerceAtLeast(0)
 }
 
@@ -248,20 +282,55 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _scanner.update { it.copy(torchEnabled = !it.torchEnabled) }
     }
 
-    fun onScanFrameFeedback(fb: ScanFrameFeedback) {
-        _scanner.update {
-            it.copy(
-                liveFeedback = fb,
-                manualCaptureError = if (fb.canManualCapture) null else it.manualCaptureError
-            )
+    fun onScanFrameFeedback(fb: ScanFrameFeedback, adjacencies: List<ObservedFaceAdjacency> = emptyList()) {
+        val cur = _scanner.value
+        if (cur.isReconstructing) return
+
+        val updatedMap = cur.registeredFaces.toMutableMap()
+        if (fb.newlyCapturedFaces.isNotEmpty()) {
+            feedback.tickHaptic(preferences.value.hapticsEnabled)
+            for (rec in fb.newlyCapturedFaces) {
+                updatedMap[rec.id] = rec
+            }
         }
-        val ready = fb.readyObservation ?: return
-        commitFaceObservation(ready)
+        val nextRescan = if (cur.rescanningSlotId != null && fb.newlyCapturedFaces.any { it.id == cur.rescanningSlotId }) {
+            null
+        } else {
+            cur.rescanningSlotId
+        }
+
+        val mergedAdj = if (adjacencies.isNotEmpty()) adjacencies else cur.observedAdjacencies
+
+        _scanner.value = cur.copy(
+            registeredFaces = updatedMap,
+            observedAdjacencies = mergedAdj,
+            rescanningSlotId = nextRescan,
+            liveFeedback = fb,
+            manualCaptureError = if (fb.canManualCapture || fb.newlyCapturedFaces.isNotEmpty()) null else cur.manualCaptureError
+        )
+
+        if (updatedMap.size >= 6 && nextRescan == null) {
+            finalizeOrderIndependentSixFaces(updatedMap, mergedAdj)
+        }
     }
 
-    fun onManualCaptureAccepted(obs: FaceLabObservation) {
-        _scanner.update { it.copy(manualCaptureError = null) }
-        commitFaceObservation(obs)
+    fun onManualRecordCaptured(rec: RegisteredFaceRecord, adjacencies: List<ObservedFaceAdjacency> = emptyList()) {
+        feedback.tickHaptic(preferences.value.hapticsEnabled)
+        val cur = _scanner.value
+        val updatedMap = cur.registeredFaces.toMutableMap().apply { put(rec.id, rec) }
+        val nextRescan = if (cur.rescanningSlotId == rec.id) null else cur.rescanningSlotId
+        val mergedAdj = if (adjacencies.isNotEmpty()) adjacencies else cur.observedAdjacencies
+
+        _scanner.value = cur.copy(
+            registeredFaces = updatedMap,
+            observedAdjacencies = mergedAdj,
+            rescanningSlotId = nextRescan,
+            manualCaptureError = null
+        )
+
+        if (updatedMap.size >= 6 && nextRescan == null) {
+            finalizeOrderIndependentSixFaces(updatedMap, mergedAdj)
+        }
     }
 
     fun onManualCaptureRejected(reason: String) {
@@ -269,86 +338,91 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _scanner.update { it.copy(manualCaptureError = reason) }
     }
 
-    private fun commitFaceObservation(obs: FaceLabObservation) {
-        feedback.tickHaptic(preferences.value.hapticsEnabled)
-        val cur = _scanner.value
-        val updatedMap = cur.capturedFaces.toMutableMap().apply { put(obs.face, obs) }
-
-        if (cur.singleRescanFace != null) {
-            _scanner.value = cur.copy(capturedFaces = updatedMap, singleRescanFace = null, liveFeedback = null)
-            if (updatedMap.size == 6) {
-                finalizeSixFaceResolution(updatedMap)
-            } else {
-                _screen.value = AppScreen.VERIFICATION
-            }
-            return
-        }
-
-        if (updatedMap.size >= 6) {
-            _scanner.value = cur.copy(capturedFaces = updatedMap, liveFeedback = null)
-            feedback.successHaptic(preferences.value.hapticsEnabled)
-            finalizeSixFaceResolution(updatedMap)
-        } else {
-            val nextIdx = (cur.stepIndex + 1).coerceAtMost(5)
-            _scanner.value = cur.copy(
-                stepIndex = nextIdx,
-                capturedFaces = updatedMap,
-                liveFeedback = null
-            )
+    fun selectSlotToRescan(slotId: Int) {
+        _scanner.update { cur ->
+            val nextRescan = if (cur.rescanningSlotId == slotId) null else slotId
+            cur.copy(rescanningSlotId = nextRescan, manualCaptureError = null)
         }
     }
 
-    fun rescanCurrentOrPreviousFace() {
+    fun cancelSlotRescan() {
+        _scanner.update { it.copy(rescanningSlotId = null, manualCaptureError = null) }
+    }
+
+    fun undoLastRegisteredFace() {
         val cur = _scanner.value
-        if (cur.singleRescanFace != null) {
-            _scanner.update { it.copy(liveFeedback = null) }
+        if (cur.rescanningSlotId != null) {
+            _scanner.update { it.copy(rescanningSlotId = null, manualCaptureError = null) }
             return
         }
-        val targetStep = if (cur.capturedFaces.containsKey(cur.activeFace)) {
-            cur.stepIndex
-        } else {
-            (cur.stepIndex - 1).coerceAtLeast(0)
-        }
-        val faceToRemove = Face.SCAN_ORDER[targetStep]
-        val nextMap = cur.capturedFaces.toMutableMap().apply { remove(faceToRemove) }
+        val last = cur.registeredFaces.values.maxByOrNull { it.capturedAtMs } ?: return
+        val nextMap = cur.registeredFaces.toMutableMap().apply { remove(last.id) }
         _scanner.value = cur.copy(
-            stepIndex = targetStep,
-            capturedFaces = nextMap,
+            registeredFaces = nextMap,
             liveFeedback = null,
             manualCaptureError = null
         )
     }
 
+    fun clearAllScannedFaces() {
+        _scanner.value = ScannerUiState(
+            torchEnabled = _scanner.value.torchEnabled,
+            cameraHardwareLevel = _scanner.value.cameraHardwareLevel
+        )
+    }
+
     fun startSingleFaceRescan(face: Face) {
-        val curMap = _scanner.value.capturedFaces
-        _scanner.value = _scanner.value.copy(
-            singleRescanFace = face,
-            capturedFaces = curMap,
-            liveFeedback = null
+        val cur = _scanner.value
+        val slotId = cur.lastReconstructionSlotMap[face]
+            ?: cur.registeredFaces.values.firstOrNull { it.displayColor == _verification.value.editedState.centerColor(face) }?.id
+            ?: 0
+        _scanner.value = cur.copy(
+            rescanningSlotId = slotId,
+            isReconstructing = false,
+            liveFeedback = null,
+            manualCaptureError = null
         )
         _screen.value = AppScreen.SCANNER
     }
 
-    private fun finalizeSixFaceResolution(observations: Map<Face, FaceLabObservation>) {
-        val resolved = GlobalColorResolver.resolveAll54(observations)
-        val validation = CubeValidator.validate(resolved.cubeState, resolved.confidenceMargins)
-        val firstSuspect = when (validation) {
-            is ValidationResult.Invalid -> validation.suspectIndices.firstOrNull()
-            is ValidationResult.Valid -> resolved.lowConfidenceIndices.firstOrNull()
+    private fun finalizeOrderIndependentSixFaces(
+        recordsMap: Map<Int, RegisteredFaceRecord>,
+        adjacencies: List<ObservedFaceAdjacency>
+    ) {
+        if (_scanner.value.isReconstructing) return
+        feedback.successHaptic(preferences.value.hapticsEnabled)
+        _scanner.update { it.copy(isReconstructing = true, manualCaptureError = null) }
+
+        val snapshotList = recordsMap.values.sortedBy { it.id }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                CubeStateReconstructor.reconstructFromRecords(snapshotList, adjacencies)
+            }
+            val firstSuspect = when (val v = result.validationResult) {
+                is ValidationResult.Invalid -> v.suspectIndices.firstOrNull()
+                is ValidationResult.Valid -> result.lowConfidenceIndices.firstOrNull()
+            }
+            _scanner.update {
+                it.copy(
+                    isReconstructing = false,
+                    lastReconstructionSlotMap = result.faceSlotAssignment,
+                    liveFeedback = null
+                )
+            }
+            _verification.value = VerificationUiState(
+                originalScannedState = result.cubeState,
+                editedState = result.cubeState,
+                undoStack = emptyList(),
+                confidenceMargins = result.confidenceMargins,
+                lowConfidenceIndices = result.lowConfidenceIndices.toSet(),
+                selectedStickerIndex = firstSuspect,
+                validationResult = result.validationResult,
+                calibratedProfile = result.calibratedProfile,
+                focusStickerTrigger = firstSuspect?.let { (++focusNonce) to it },
+                fromCameraScan = true
+            )
+            _screen.value = AppScreen.VERIFICATION
         }
-        _verification.value = VerificationUiState(
-            originalScannedState = resolved.cubeState,
-            editedState = resolved.cubeState,
-            undoStack = emptyList(),
-            confidenceMargins = resolved.confidenceMargins,
-            lowConfidenceIndices = resolved.lowConfidenceIndices.toSet(),
-            selectedStickerIndex = firstSuspect,
-            validationResult = validation,
-            calibratedProfile = resolved.calibratedProfile,
-            focusStickerTrigger = firstSuspect?.let { (++focusNonce) to it },
-            fromCameraScan = true
-        )
-        _screen.value = AppScreen.VERIFICATION
     }
 
     // ---- Verification Actions ----
@@ -568,26 +642,52 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onArTrackedPose(pose: TrackedCubePose) {
         val cur = _arSolving.value
-        if (cur.isPaused || cur.isReplanning || _screen.value != AppScreen.AR_SOLVING) return
+        if ((cur.isPaused && !cur.showOrientationAssistant) || cur.isReplanning || _screen.value != AppScreen.AR_SOLVING) return
 
         val snap = moveVerifier.onObservation(
             canonicalCurrentState = cur.currentCanonicalState,
             canonicalTargetMove = cur.currentCanonicalMove,
             observedFront9 = pose.observedFrontColors,
             trackingStatus = pose.status,
-            autoAdvanceEnabled = preferences.value.autoAdvanceVerification,
+            autoAdvanceEnabled = preferences.value.autoAdvanceVerification && !cur.showOrientationAssistant,
             nowMs = pose.timestampMs
         )
 
         val prevState = cur.verification.state
         val shouldExpandMini = pose.status != TrackingStatus.LOCKED_6DOF || snap.isHiddenBackFace
+        val lockedQuad = if (pose.status == TrackingStatus.LOCKED_6DOF) pose.trackedQuadPreviewNorm else null
+
+        // Auto-dismiss Orientation Assistant as soon as camera confidently recognizes the held orientation
+        if (cur.showOrientationAssistant &&
+            pose.status == TrackingStatus.LOCKED_6DOF &&
+            pose.orientationMatchScore >= 8 &&
+            snap.state == VerificationState.WAITING
+        ) {
+            feedback.tickHaptic(preferences.value.hapticsEnabled)
+            _arSolving.update {
+                it.copy(
+                    trackingStatus = pose.status,
+                    verification = snap,
+                    trackedQuadPreviewNorm = lockedQuad,
+                    lastOrientationMatchScore = pose.orientationMatchScore,
+                    showOrientationAssistant = false,
+                    orientationAssistantDismissedManually = false,
+                    isPaused = false,
+                    miniCubeExpanded = shouldExpandMini
+                )
+            }
+            return
+        }
 
         if (snap.state == VerificationState.CONFIRMED && prevState != VerificationState.CONFIRMED) {
             _arSolving.update {
                 it.copy(
                     trackingStatus = pose.status,
                     verification = snap,
+                    trackedQuadPreviewNorm = lockedQuad,
+                    lastOrientationMatchScore = pose.orientationMatchScore,
                     showWrongMoveCorrectionArrow = false,
+                    showObservedWrongCube = false,
                     miniCubeExpanded = shouldExpandMini
                 )
             }
@@ -597,12 +697,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         if (snap.state == VerificationState.WRONG_MOVE && prevState != VerificationState.WRONG_MOVE) {
             feedback.warningDoubleHaptic(preferences.value.hapticsEnabled)
+            _arSolving.update {
+                it.copy(
+                    trackingStatus = pose.status,
+                    verification = snap,
+                    trackedQuadPreviewNorm = lockedQuad,
+                    lastOrientationMatchScore = pose.orientationMatchScore,
+                    isPaused = true,
+                    showObservedWrongCube = true,
+                    miniCubeExpanded = true
+                )
+            }
+            return
         }
+
+        val openAssistantForDesync = snap.state == VerificationState.DESYNCHRONIZED &&
+            prevState != VerificationState.DESYNCHRONIZED &&
+            !cur.orientationAssistantDismissedManually
 
         _arSolving.update {
             it.copy(
                 trackingStatus = pose.status,
                 verification = snap,
+                trackedQuadPreviewNorm = lockedQuad,
+                lastOrientationMatchScore = pose.orientationMatchScore,
+                showOrientationAssistant = it.showOrientationAssistant || openAssistantForDesync,
                 miniCubeExpanded = shouldExpandMini
             )
         }
@@ -641,8 +760,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _arSolving.update {
             it.copy(
                 currentStepIndex = nextIdx,
+                isPaused = false,
                 verification = nextSnap,
-                showWrongMoveCorrectionArrow = false
+                showWrongMoveCorrectionArrow = false,
+                showObservedWrongCube = false,
+                showOrientationAssistant = false,
+                orientationAssistantDismissedManually = false
             )
         }
         if (!fromAutoVerify || preferences.value.voiceCoachingEnabled) {
@@ -658,8 +781,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _arSolving.update {
             it.copy(
                 currentStepIndex = prevIdx,
+                isPaused = false,
                 verification = prevSnap,
-                showWrongMoveCorrectionArrow = false
+                showWrongMoveCorrectionArrow = false,
+                showObservedWrongCube = false,
+                showOrientationAssistant = false
             )
         }
         feedback.tickHaptic(preferences.value.hapticsEnabled)
@@ -680,6 +806,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 isPaused = false,
                 verification = snap,
                 showWrongMoveCorrectionArrow = false,
+                showObservedWrongCube = false,
+                showOrientationAssistant = false,
+                orientationAssistantDismissedManually = false,
+                trackedQuadPreviewNorm = null,
                 elapsedMs = 0L
             )
         }
@@ -687,7 +817,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showUndoCorrectionArrow() {
-        _arSolving.update { it.copy(showWrongMoveCorrectionArrow = true) }
+        _arSolving.update {
+            it.copy(
+                showWrongMoveCorrectionArrow = true,
+                showObservedWrongCube = false,
+                isPaused = false
+            )
+        }
+    }
+
+    fun toggleObservedWrongCube() {
+        _arSolving.update { it.copy(showObservedWrongCube = !it.showObservedWrongCube) }
+    }
+
+    fun openOrientationAssistant() {
+        _arSolving.update {
+            it.copy(
+                showOrientationAssistant = true,
+                orientationAssistantDismissedManually = false,
+                showObservedWrongCube = false
+            )
+        }
+    }
+
+    fun confirmOrientationHeld() {
+        val cur = _arSolving.value
+        moveVerifier.resetForStep(cur.verification.activeOrientation)
+        val snap = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
+        _arSolving.update {
+            it.copy(
+                verification = snap,
+                showOrientationAssistant = false,
+                orientationAssistantDismissedManually = true,
+                isPaused = false,
+                showObservedWrongCube = false
+            )
+        }
+        feedback.tickHaptic(preferences.value.hapticsEnabled)
     }
 
     fun recalibrateTracking() {
@@ -698,6 +864,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 verification = snap,
                 showWrongMoveCorrectionArrow = false,
+                showObservedWrongCube = false,
+                trackedQuadPreviewNorm = null,
                 trackingStatus = TrackingStatus.ACQUIRING
             )
         }
@@ -733,8 +901,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         moves = outcome.moves,
                         stepStates = newStates,
                         currentStepIndex = 0,
+                        isPaused = false,
                         isReplanning = false,
                         showWrongMoveCorrectionArrow = false,
+                        showObservedWrongCube = false,
+                        showOrientationAssistant = false,
                         verification = snap,
                         optimality = outcome.optimality
                     )
@@ -749,8 +920,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun announceCurrentStep() {
         val cur = _arSolving.value
-        val move = cur.displayedViewMove ?: return
-        val spoken = "Step ${cur.currentStepIndex + 1} of ${cur.totalSteps}: ${move.plainLanguageInstruction()}"
+        val instruction = cur.activeInstruction
+        if (instruction.viewMove == null) return
+        val spoken = "Step ${instruction.stepNumber} of ${instruction.totalSteps}: ${instruction.primaryInstruction}"
         feedback.speakIfEnabled(spoken, preferences.value.voiceCoachingEnabled)
     }
 

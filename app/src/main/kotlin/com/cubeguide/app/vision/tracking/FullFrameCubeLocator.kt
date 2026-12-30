@@ -710,6 +710,98 @@ class FullFrameCubeScanner(
         return pipeline.validateManualCapture(feedback, nowMs)
     }
 
+    fun beginSingleFaceRescan(slotId: Int) {
+        pipeline.beginSingleFaceRescan(slotId)
+    }
+
+    fun cancelSingleFaceRescan() {
+        pipeline.cancelSingleFaceRescan()
+    }
+
+    fun removeRegisteredFace(slotId: Int) {
+        pipeline.removeRegisteredFace(slotId)
+    }
+
+    fun reconstructCompleteCube(): CubeReconstructionResult? {
+        return pipeline.reconstructRegisteredCube()
+    }
+
+    fun validateOrderIndependentManualCapture(nowMs: Long): ManualCaptureDecision {
+        return pipeline.validateOrderIndependentManualCapture(nowMs)
+    }
+
+    /**
+     * Full-frame order-independent + multi-face automatic scanning pass on a raw RGB frame.
+     */
+    fun processFullFrameOrderIndependent(
+        frame: PatchRgb,
+        nowMs: Long,
+        previewWidth: Int = 0,
+        previewHeight: Int = 0,
+        maxCandidates: Int = 8
+    ): ScanFrameFeedback {
+        val t0 = System.nanoTime()
+        val w = frame.width
+        val h = frame.height
+        val visibleBounds: VisibleAnalysisBounds? = if (previewWidth > 0 && previewHeight > 0) {
+            PreviewToAnalysisMapper.visibleAnalysisBounds(previewWidth, previewHeight, w, h)
+        } else {
+            null
+        }
+        val fullRect = visibleBounds?.toPixelRect(w, h) ?: PixelRect(0, 0, w, h)
+
+        val plan = tracker.nextSearchPlan(w, h, visibleBounds, nowMs)
+        var rawCandidates = locator.findCandidates(
+            frame = frame,
+            searchRect = plan.searchRoi,
+            maxCandidates = maxCandidates,
+            tracker = tracker,
+            nowMs = nowMs
+        )
+        var usedRoi = !plan.isFullFrame
+        var faceCandidates = buildFaceCandidates(frame, rawCandidates, visibleBounds)
+
+        if (usedRoi && (faceCandidates.isEmpty() || faceCandidates.none { c ->
+                val ev = c.cachedEval ?: pipeline.evaluateCandidateStatic(c.quad, c.warpedPatch).also { c.cachedEval = it }
+                ev.presenceOk && ev.grid.passed
+            })
+        ) {
+            rawCandidates = locator.findCandidates(
+                frame = frame,
+                searchRect = fullRect,
+                maxCandidates = maxCandidates,
+                tracker = tracker,
+                nowMs = nowMs
+            )
+            faceCandidates = buildFaceCandidates(frame, rawCandidates, visibleBounds)
+            usedRoi = false
+        }
+
+        val fb = pipeline.processOrderIndependentCandidates(
+            candidates = faceCandidates,
+            nowMs = nowMs,
+            tracker = tracker,
+            isUsingRoiTracking = usedRoi
+        )
+
+        val previewNormQuad = fb.trackedQuadAnalysisPx?.map { pt ->
+            PreviewToAnalysisMapper.mapAnalysisPointToPreview(pt.x, pt.y, previewWidth, previewHeight, w, h)
+        }
+        val mappedFaces = fb.trackedFaces.map { faceOverlay ->
+            faceOverlay.copy(
+                cornersPreviewNorm = faceOverlay.cornersAnalysisPx.map { pt ->
+                    PreviewToAnalysisMapper.mapAnalysisPointToPreview(pt.x, pt.y, previewWidth, previewHeight, w, h)
+                }
+            )
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        return fb.copy(
+            trackedQuadPreviewNorm = previewNormQuad,
+            trackedFaces = mappedFaces,
+            processingTimeMs = elapsedMs
+        )
+    }
+
     fun processFullFrame(
         frame: PatchRgb,
         nowMs: Long,

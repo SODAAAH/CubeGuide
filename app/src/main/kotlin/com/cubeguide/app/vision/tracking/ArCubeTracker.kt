@@ -1,9 +1,14 @@
 package com.cubeguide.app.vision.tracking
 
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.cubeguide.app.model.CubeColor
+import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeOrientation
 import com.cubeguide.app.model.CubeState
+import com.cubeguide.app.vision.camera.NormPoint
+import com.cubeguide.app.vision.camera.PixelRect
+import com.cubeguide.app.vision.camera.PreviewToAnalysisMapper
 import com.cubeguide.app.vision.color.CalibratedColorProfile
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.CvType
@@ -34,11 +39,49 @@ data class CameraIntrinsics(
     val width: Int,
     val height: Int
 ) {
+    /**
+     * Scales raw sensor intrinsics cleanly to upright analysis image dimensions:
+     * - Transposes (width, height) and (fx, fy) when sensor orientation (landscape) differs from
+     *   upright analysis orientation (portrait) so pixels remain square (fx == fy).
+     * - Uses uniform crop scaling (Camera2 center-crops 4:3 active array to 16:9 without stretching).
+     */
     fun scaledTo(targetW: Int, targetH: Int): CameraIntrinsics {
-        if (width <= 0 || height <= 0) return defaultFor(targetW, targetH)
-        val sx = targetW.toDouble() / width.toDouble()
-        val sy = targetH.toDouble() / height.toDouble()
-        return CameraIntrinsics(fx * sx, fy * sy, cx * sx, cy * sy, targetW, targetH)
+        if (width <= 0 || height <= 0 || targetW <= 0 || targetH <= 0) return defaultFor(targetW, targetH)
+        val rotated90 = (width > height) != (targetW > targetH)
+        val srcW = if (rotated90) height.toDouble() else width.toDouble()
+        val srcH = if (rotated90) width.toDouble() else height.toDouble()
+        val srcFx = if (rotated90) fy else fx
+        val srcFy = if (rotated90) fx else fy
+        val uniformScale = max(targetW.toDouble() / srcW, targetH.toDouble() / srcH)
+        val fUniform = 0.5 * (srcFx + srcFy) * uniformScale
+        return CameraIntrinsics(
+            fx = fUniform,
+            fy = fUniform,
+            cx = targetW * 0.5,
+            cy = targetH * 0.5,
+            width = targetW,
+            height = targetH
+        )
+    }
+
+    /**
+     * Adjusts upright analysis-space intrinsics for a full-screen CameraX PreviewView displaying
+     * the stream under `PreviewView.ScaleType.FILL_CENTER`, ensuring OpenGL 3D AR overlays project
+     * pixel-for-pixel onto the physical Rubik's Cube across 20:9 / 16:9 / 4:3 screens.
+     */
+    fun forFillCenterPreview(previewWidth: Int, previewHeight: Int): CameraIntrinsics {
+        if (previewWidth <= 0 || previewHeight <= 0 || width <= 0 || height <= 0) return this
+        val bounds = PreviewToAnalysisMapper.visibleAnalysisBounds(previewWidth, previewHeight, width, height)
+        val scaleX = previewWidth.toDouble() / bounds.widthPx
+        val scaleY = previewHeight.toDouble() / bounds.heightPx
+        return CameraIntrinsics(
+            fx = fx * scaleX,
+            fy = fy * scaleY,
+            cx = (cx - bounds.leftPx) * scaleX,
+            cy = (cy - bounds.topPx) * scaleY,
+            width = previewWidth,
+            height = previewHeight
+        )
     }
 
     companion object {
@@ -58,7 +101,9 @@ data class TrackedCubePose(
     val observedFrontColors: List<CubeColor>?,
     val reprojectionErrorPx: Double,
     val confidence: Float,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val trackedQuadPreviewNorm: List<NormPoint>? = null,
+    val orientationMatchScore: Int = 0
 )
 
 /**
@@ -75,33 +120,51 @@ class ArCubeTracker {
 
     private val yuvConverter = CameraYuvConverter()
     private val poseFilter = OneEuroPoseFilter(minCutoffHz = 1.0, betaPos = 0.05, betaRot = 0.08)
-    private val warpedFace = Mat(240, 240, CvType.CV_8UC3)
-    private val blurredFace = Mat(240, 240, CvType.CV_8UC3)
+    private val stickerClusterLocator = FullFrameCubeLocator()
+    private val gridVerifier = CubeScanPipeline()
+    private val warpedFace = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
+    private val blurredFace = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
+    private val patchBytes = ByteArray(CubeScanPipeline.PATCH_SIZE * CubeScanPipeline.PATCH_SIZE * 3)
+    private var rgbBytesScratch = ByteArray(0)
 
     private var lastLockedMs: Long = 0L
     private var lastAnalyzedMs: Long = 0L
+    private var lastLogMs: Long = 0L
     private var prevQuadBounds: Rect? = null
+    private var prevRawCorners: List<Pt2D>? = null
     private var stableOrientation: CubeOrientation = CubeOrientation.IDENTITY
     private var candidateOrientation: CubeOrientation? = null
     private var candidateOrientationFrames: Int = 0
     private var lastModelView = FloatArray(16)
     private var lastProjection = FloatArray(16)
 
-    // Standard 57 mm Rubik's Cube front-face 3D object points (+Z = +28.5 mm toward camera)
-    // OpenCV IPPE_SQUARE requires clockwise order in local plane: TL, TR, BR, BL
+    @Volatile var previewWidth: Int = 0
+    @Volatile var previewHeight: Int = 0
+
+    fun updatePreviewViewport(width: Int, height: Int) {
+        previewWidth = width
+        previewHeight = height
+    }
+
+    // Standard 57 mm Rubik's Cube front-face 3D object points in the Z = 0 plane.
+    // OpenCV SOLVEPNP_IPPE_SQUARE strictly requires Z = 0 (coplanar square centered at origin,
+    // ordered TL, TR, BR, BL); after solving (R, t_plane), we shift to the cube center via
+    // t_cube = t_plane - R * [0, 0, halfSize]^T so the cube center sits at (0,0,0) and the
+    // front face sits at z = +halfSize (+28.5 mm toward camera).
     private val squareObjectPoints: MatOfPoint3f by lazy {
-        val h = 0.0285 // half of 57 mm in meters
+        val h = CUBE_HALF_SIZE_M
         MatOfPoint3f(
-            Point3(-h,  h, h), // TL
-            Point3( h,  h, h), // TR
-            Point3( h, -h, h), // BR
-            Point3(-h, -h, h)  // BL
+            Point3(-h,  h, 0.0), // TL
+            Point3( h,  h, 0.0), // TR
+            Point3( h, -h, 0.0), // BR
+            Point3(-h, -h, 0.0)  // BL
         )
     }
 
     fun reset(initialOrientation: CubeOrientation = CubeOrientation.IDENTITY) {
         poseFilter.reset()
         prevQuadBounds = null
+        prevRawCorners = null
         lastLockedMs = 0L
         stableOrientation = initialOrientation
         candidateOrientation = null
@@ -113,6 +176,7 @@ class ArCubeTracker {
         rawIntrinsics: CameraIntrinsics?,
         expectedState: CubeState,
         colorProfile: CalibratedColorProfile,
+        targetMove: CubeMove? = null,
         targetIntervalMs: Long = 33L
     ): TrackedCubePose? {
         val nowMs = System.currentTimeMillis()
@@ -123,7 +187,7 @@ class ArCubeTracker {
             return lostPose(nowMs)
         }
 
-        // Subsample by 2 on high-res streams so CV runs smoothly in <8 ms on Snapdragon 7s Gen 2
+        val t0 = System.nanoTime()
         val step = if (image.width >= 960 || image.height >= 960) 2 else 1
         val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return lostPose(nowMs)
         val w = rgb.cols()
@@ -131,12 +195,12 @@ class ArCubeTracker {
         if (w < 120 || h < 120) return lostPose(nowMs)
 
         val intrinsics = rawIntrinsics?.scaledTo(w, h) ?: CameraIntrinsics.defaultFor(w, h)
+        val previewIntrinsics = intrinsics.forFillCenterPreview(previewWidth, previewHeight)
+        val expectedNextState = targetMove?.let { expectedState.applyMove(it) }
 
-        // Stage 1 / Stage 2 adaptive search ROI (1.45x expanded crop around last locked box;
-        // full-frame search when acquiring with zero artificial center cropping)
         val searchRect = prevQuadBounds?.let { b ->
-            val padX = (b.width * 0.38).toInt().coerceAtLeast(28)
-            val padY = (b.height * 0.38).toInt().coerceAtLeast(28)
+            val padX = (b.width * 0.42).toInt().coerceAtLeast(32)
+            val padY = (b.height * 0.42).toInt().coerceAtLeast(32)
             val x0 = (b.x - padX).coerceAtLeast(0)
             val y0 = (b.y - padY).coerceAtLeast(0)
             val x1 = (b.x + b.width + padX).coerceAtMost(w)
@@ -145,21 +209,92 @@ class ArCubeTracker {
         } ?: Rect(0, 0, w, h)
 
         val roi = Mat(rgb, searchRect)
-        var localQuad = CubeFaceAnalyzer.detectBestFaceQuad(roi, fullFrameArea = w.toDouble() * h.toDouble())
-        roi.release()
-
-        // If tight tracking ROI missed (e.g., rapid hand move), immediately retry full-frame!
-        var activeSearchRect = searchRect
-        if (localQuad == null && prevQuadBounds != null) {
-            activeSearchRect = Rect(0, 0, w, h)
-            localQuad = CubeFaceAnalyzer.detectBestFaceQuad(rgb, fullFrameArea = w.toDouble() * h.toDouble())
+        val rawCandidates = ArrayList<List<Pt2D>>(8)
+        try {
+            val cvCands = CubeFaceAnalyzer.detectCandidateFaceQuads(
+                roiRgb = roi,
+                fullFrameArea = w.toDouble() * h.toDouble(),
+                maxCandidates = 4
+            )
+            for (c in cvCands) {
+                rawCandidates.add(c.corners.map { Pt2D(it.x + searchRect.x, it.y + searchRect.y) })
+            }
+        } finally {
+            roi.release()
         }
 
-        if (localQuad == null) {
+        prevRawCorners?.let { prevPts ->
+            val alreadyNear = rawCandidates.any { ProjectiveTransform.quadBoundsOverlapRatio(it, prevPts) > 0.80 }
+            if (!alreadyNear) rawCandidates.add(prevPts)
+        }
+
+        if (rawCandidates.size <= 1 || prevQuadBounds == null) {
+            val needed = w * h * 3
+            if (rgbBytesScratch.size < needed) rgbBytesScratch = ByteArray(needed)
+            rgb.get(0, 0, rgbBytesScratch)
+            val framePatch = PatchRgb(w, h, rgbBytesScratch)
+            val clusterCands = stickerClusterLocator.findCandidates(framePatch, PixelRect(0, 0, w, h), maxCandidates = 4)
+            for (c in clusterCands) {
+                rawCandidates.add(c.corners)
+            }
+        }
+
+        val pSize = CubeScanPipeline.PATCH_SIZE
+        val dstMat = MatOfPoint2f(
+            Point(0.0, 0.0),
+            Point(pSize - 1.0, 0.0),
+            Point(pSize - 1.0, pSize - 1.0),
+            Point(0.0, pSize - 1.0)
+        )
+        var bestOrderedPts: List<Pt2D>? = null
+        var bestObservedColors: List<CubeColor>? = null
+        var bestRanked: List<Pair<CubeOrientation, Int>>? = null
+        var bestCompositeScore = -1.0
+        var bestStateMatchCount = 0
+
+        try {
+            for (candRaw in rawCandidates) {
+                val ordered = ProjectiveTransform.orderQuadClockwise(candRaw, referencePrev = prevRawCorners)
+                val srcMat = MatOfPoint2f(*Array(4) { i -> Point(ordered[i].x, ordered[i].y) })
+                val hMat = Imgproc.getPerspectiveTransform(srcMat, dstMat)
+                Imgproc.warpPerspective(rgb, warpedFace, hMat, Size(pSize.toDouble(), pSize.toDouble()))
+                srcMat.release(); hMat.release()
+
+                Imgproc.medianBlur(warpedFace, blurredFace, 3)
+                blurredFace.get(0, 0, patchBytes)
+
+                val quadGeo = QuadGeometry(ordered, ProjectiveTransform.isStrictlyConvexQuad(ordered), w, h)
+                val eval = gridVerifier.evaluateCandidateStatic(quadGeo, PatchRgb(pSize, pSize, patchBytes))
+                if (!eval.presenceOk || !eval.perspectiveUsable || !eval.grid.passed) continue
+
+                val colors = eval.labTiles.map { colorProfile.classifySingle(it).first }
+                val rankedCurrent = CubeOrientation.matchFrontFace(expectedState, colors)
+                val scoreCurrent = rankedCurrent.firstOrNull()?.second ?: 0
+                val scoreNext = expectedNextState?.let {
+                    CubeOrientation.matchFrontFace(it, colors).firstOrNull()?.second ?: 0
+                } ?: 0
+                val stateMatch = max(scoreCurrent, scoreNext)
+                val composite = stateMatch * 10.0 + eval.grid.validBoundaries * 1.5 - eval.grid.meanCoreLabStd
+
+                if (composite > bestCompositeScore) {
+                    bestCompositeScore = composite
+                    bestOrderedPts = ordered
+                    bestObservedColors = colors
+                    bestRanked = rankedCurrent
+                    bestStateMatchCount = stateMatch
+                }
+            }
+        } finally {
+            dstMat.release()
+        }
+
+        if (bestOrderedPts == null || bestStateMatchCount < 4) {
             val lostElapsed = nowMs - lastLockedMs
             if (lostElapsed > LOSS_TIMEOUT_MS) {
                 prevQuadBounds = null
+                prevRawCorners = null
                 poseFilter.reset()
+                logTelemetry(nowMs, t0, "LOST", w, h, rawCandidates.size, bestStateMatchCount, Double.POSITIVE_INFINITY)
                 return lostPose(nowMs)
             }
             return TrackedCubePose(
@@ -174,25 +309,26 @@ class ArCubeTracker {
             )
         }
 
-        val fullQuad = Array(4) { i ->
-            Point(localQuad[i].x + activeSearchRect.x, localQuad[i].y + activeSearchRect.y)
-        }
+        val fullQuad = Array(4) { i -> Point(bestOrderedPts[i].x, bestOrderedPts[i].y) }
         val minX = fullQuad.minOf { it.x }.toInt().coerceIn(0, w - 1)
         val minY = fullQuad.minOf { it.y }.toInt().coerceIn(0, h - 1)
         val maxX = fullQuad.maxOf { it.x }.toInt().coerceIn(minX + 1, w)
         val maxY = fullQuad.maxOf { it.y }.toInt().coerceIn(minY + 1, h)
         prevQuadBounds = Rect(minX, minY, maxX - minX, maxY - minY)
+        prevRawCorners = bestOrderedPts
 
-        // Closed-form planar pose via OpenCV SOLVEPNP_IPPE_SQUARE
         val poseResult = solvePlanarIppeSquare(fullQuad, intrinsics, poseFilter.lastQuaternion)
-            ?: return lostPose(nowMs)
-
-        val (rawT, rawQ, reprojErr) = poseResult
-        if (reprojErr > 12.0 || rawT[2] !in 0.08..1.20) {
+        if (poseResult == null) {
+            logTelemetry(nowMs, t0, "PNP_NULL", w, h, rawCandidates.size, bestStateMatchCount, Double.POSITIVE_INFINITY)
             return lostPose(nowMs)
         }
 
-        // Smooth translation & orientation with speed-adaptive 1€ Filter
+        val (rawT, rawQ, reprojErr) = poseResult
+        if (reprojErr > 12.0 || rawT[2] !in 0.07..1.40) {
+            logTelemetry(nowMs, t0, "PNP_REJECT(z=${"%.2f".format(rawT[2])})", w, h, rawCandidates.size, bestStateMatchCount, reprojErr)
+            return lostPose(nowMs)
+        }
+
         val (smoothT, smoothQ) = poseFilter.filter(
             rawT[0], rawT[1], rawT[2],
             rawQ,
@@ -200,29 +336,13 @@ class ArCubeTracker {
         )
 
         val mvGl = buildOpenGlModelView(smoothQ.toRotationMatrix3x3(), smoothT)
-        val projGl = buildOpenGlProjection(intrinsics, near = 0.02f, far = 4.0f)
+        val projGl = buildOpenGlProjection(previewIntrinsics, near = 0.02f, far = 4.0f)
         lastModelView = mvGl
         lastProjection = projGl
         lastLockedMs = nowMs
 
-        // Warp front face -> sample 9 CIELAB tiles -> classify with scan-calibrated profile
-        val srcMat = MatOfPoint2f(*fullQuad)
-        val dstMat = MatOfPoint2f(
-            Point(0.0, 0.0),
-            Point(239.0, 0.0),
-            Point(239.0, 239.0),
-            Point(0.0, 239.0)
-        )
-        val hMat = Imgproc.getPerspectiveTransform(srcMat, dstMat)
-        Imgproc.warpPerspective(rgb, warpedFace, hMat, Size(240.0, 240.0))
-        srcMat.release(); dstMat.release(); hMat.release()
-
-        Imgproc.medianBlur(warpedFace, blurredFace, 5)
-        val (labTiles, _, _) = CubeFaceAnalyzer.sampleNineTilesTrimmedLab(blurredFace)
-        val observedColors = labTiles.map { colorProfile.classifySingle(it).first }
-
-        // 24-Orientation match with 3-frame hysteresis against expected state S_t
-        val ranked = CubeOrientation.matchFrontFace(expectedState, observedColors)
+        val observedColors = bestObservedColors ?: emptyList()
+        val ranked = bestRanked ?: emptyList()
         val bestMatch = ranked.firstOrNull()
         val secondMatch = ranked.getOrNull(1)
         if (bestMatch != null && bestMatch.second >= 7 &&
@@ -230,7 +350,7 @@ class ArCubeTracker {
         ) {
             if (bestMatch.first.id == candidateOrientation?.id) {
                 candidateOrientationFrames++
-                if (candidateOrientationFrames >= 3) {
+                if (candidateOrientationFrames >= 2) {
                     stableOrientation = bestMatch.first
                 }
             } else {
@@ -239,8 +359,14 @@ class ArCubeTracker {
             }
         }
 
-        val conf = ((1.0 - reprojErr / 12.0).coerceIn(0.3, 1.0) *
-            ((bestMatch?.second ?: 5) / 9.0).coerceIn(0.5, 1.0)).toFloat()
+        val previewNormQuad = bestOrderedPts.map { pt ->
+            PreviewToAnalysisMapper.mapAnalysisPointToPreview(pt.x, pt.y, previewWidth, previewHeight, w, h)
+        }
+
+        val conf = ((1.0 - reprojErr / 12.0).coerceIn(0.35, 1.0) *
+            ((bestStateMatchCount) / 9.0).coerceIn(0.5, 1.0)).toFloat()
+
+        logTelemetry(nowMs, t0, "LOCKED(z=${"%.2f".format(rawT[2])}m)", w, h, rawCandidates.size, bestStateMatchCount, reprojErr)
 
         return TrackedCubePose(
             status = TrackingStatus.LOCKED_6DOF,
@@ -250,7 +376,30 @@ class ArCubeTracker {
             observedFrontColors = observedColors,
             reprojectionErrorPx = reprojErr,
             confidence = conf,
-            timestampMs = nowMs
+            timestampMs = nowMs,
+            trackedQuadPreviewNorm = previewNormQuad,
+            orientationMatchScore = bestMatch?.second ?: 0
+        )
+    }
+
+    private fun logTelemetry(
+        nowMs: Long,
+        t0Ns: Long,
+        tag: String,
+        w: Int,
+        h: Int,
+        cands: Int,
+        match: Int,
+        reproj: Double
+    ) {
+        if (nowMs - lastLogMs < 600L) return
+        lastLogMs = nowMs
+        val ms = (System.nanoTime() - t0Ns) / 1_000_000.0
+        Log.i(
+            "CubeGuideAr",
+            "status=$tag ms=${"%.1f".format(ms)} frame=${w}x${h} pv=${previewWidth}x${previewHeight} " +
+                "cands=$cands match=$match/9 reproj=${if (reproj.isFinite()) "%.2f".format(reproj) else "inf"} " +
+                "ori=${stableOrientation.frontFace.code}/${stableOrientation.upFace.code}"
         )
     }
 
@@ -317,7 +466,8 @@ class ArCubeTracker {
                 if (score < bestScore) {
                     bestScore = score
                     bestIdx = i
-                    bestT = tArr.copyOf()
+                    // Shift origin from Z=0 front-face plane back to cube center (z = +h -> 0)
+                    bestT = shiftFrontPlaneToCubeCenter(rArr, tArr, CUBE_HALF_SIZE_M)
                     bestQ = q
                     bestErr = err
                 }
@@ -394,10 +544,27 @@ class ArCubeTracker {
         warpedFace.release()
         blurredFace.release()
         squareObjectPoints.release()
+        rgbBytesScratch = ByteArray(0)
     }
 
     companion object {
         private const val LOSS_TIMEOUT_MS = 280L
+        internal const val CUBE_HALF_SIZE_M = 0.0285 // half of 57 mm physical cube
+
+        /**
+         * Shifts an IPPE_SQUARE planar translation (`Z = 0` on the front face) into the 3D cube's
+         * volumetric center coordinate frame where the front face sits at `z_local = +halfSizeM`:
+         *   `t_cube = t_plane - R * [0, 0, halfSizeM]^T`
+         */
+        internal fun shiftFrontPlaneToCubeCenter(
+            r3x3: DoubleArray,
+            tPlane: DoubleArray,
+            halfSizeM: Double = CUBE_HALF_SIZE_M
+        ): DoubleArray = doubleArrayOf(
+            tPlane[0] - r3x3[2] * halfSizeM,
+            tPlane[1] - r3x3[5] * halfSizeM,
+            tPlane[2] - r3x3[8] * halfSizeM
+        )
 
         /**
          * Converts OpenCV camera-frame rigid transform (X right, Y down, Z forward)

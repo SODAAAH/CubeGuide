@@ -40,7 +40,8 @@ import kotlin.math.roundToInt
  */
 class CubeFaceAnalyzer(
     autoHoldMs: Long = 460L,
-    colorConfig: ColorCalibrationConfig = ColorCalibrationConfig()
+    colorConfig: ColorCalibrationConfig = ColorCalibrationConfig(),
+    private val orderIndependentMode: Boolean = true
 ) {
     private val yuvConverter = CameraYuvConverter()
     private val pipeline = CubeScanPipeline(autoHoldMs = autoHoldMs, colorConfig = colorConfig)
@@ -71,13 +72,43 @@ class CubeFaceAnalyzer(
         pipeline.removeCapturedFace(face)
     }
 
+    fun restoreRegistry(records: Collection<RegisteredFaceRecord>, rescanSlotId: Int? = null) {
+        pipeline.registry.restoreRecords(records, rescanSlotId)
+    }
+
+    fun observedAdjacencies(): List<ObservedFaceAdjacency> = pipeline.registry.allAdjacencies()
+
+    fun beginSingleFaceRescan(slotId: Int) {
+        pipeline.beginSingleFaceRescan(slotId)
+    }
+
+    fun cancelSingleFaceRescan() {
+        pipeline.cancelSingleFaceRescan()
+    }
+
+    fun removeRegisteredFace(slotId: Int) {
+        pipeline.removeRegisteredFace(slotId)
+    }
+
+    fun removeLastRegisteredFace(): Int? {
+        return pipeline.removeLastRegisteredFace()
+    }
+
+    fun registeredFaces(): List<RegisteredFaceRecord> = pipeline.registry.allRecords()
+
+    fun reconstructCompleteCube(): CubeReconstructionResult? = pipeline.reconstructRegisteredCube()
+
     fun resetHold() {
         tracker.reset()
         pipeline.resetAll()
     }
 
     fun validateManualCapture(feedback: ScanFrameFeedback?): ManualCaptureDecision {
-        return pipeline.validateManualCapture(feedback, System.currentTimeMillis())
+        return if (orderIndependentMode) {
+            pipeline.validateOrderIndependentManualCapture(System.currentTimeMillis())
+        } else {
+            pipeline.validateManualCapture(feedback, System.currentTimeMillis())
+        }
     }
 
     fun analyzeFrame(
@@ -173,12 +204,21 @@ class CubeFaceAnalyzer(
             }
         }
 
-        val fb = pipeline.processCandidates(
-            candidates = faceCandidates,
-            nowMs = nowMs,
-            tracker = tracker,
-            isUsingRoiTracking = usedRoi
-        )
+        val fb = if (orderIndependentMode) {
+            pipeline.processOrderIndependentCandidates(
+                candidates = faceCandidates,
+                nowMs = nowMs,
+                tracker = tracker,
+                isUsingRoiTracking = usedRoi
+            )
+        } else {
+            pipeline.processCandidates(
+                candidates = faceCandidates,
+                nowMs = nowMs,
+                tracker = tracker,
+                isUsingRoiTracking = usedRoi
+            )
+        }
 
         val previewNormQuad = fb.trackedQuadAnalysisPx?.map { pt ->
             PreviewToAnalysisMapper.mapAnalysisPointToPreview(
@@ -188,6 +228,20 @@ class CubeFaceAnalyzer(
                 previewHeight = pH,
                 analysisWidth = w,
                 analysisHeight = h
+            )
+        }
+        val mappedOverlays = fb.trackedFaces.map { faceOverlay ->
+            faceOverlay.copy(
+                cornersPreviewNorm = faceOverlay.cornersAnalysisPx.map { pt ->
+                    PreviewToAnalysisMapper.mapAnalysisPointToPreview(
+                        xPx = pt.x,
+                        yPx = pt.y,
+                        previewWidth = pW,
+                        previewHeight = pH,
+                        analysisWidth = w,
+                        analysisHeight = h
+                    )
+                }
             )
         }
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
@@ -204,7 +258,8 @@ class CubeFaceAnalyzer(
             } ?: "quad=none"
             Log.i(
                 TAG,
-                "state=${fb.scannerState} ms=${"%.1f".format(elapsedMs)} frame=${w}x${h} pv=${pW}x${pH} " +
+                "state=${fb.scannerState} reg=${fb.registeredFacesSnapshot.size}/6 faces=${mappedOverlays.size} " +
+                    "ms=${"%.1f".format(elapsedMs)} frame=${w}x${h} pv=${pW}x${pH} " +
                     "cands=${faceCandidates.size} roi=$usedRoi $quadStr " +
                     "gates=[1p=${g.gate1Presence},1a=${g.gate1Aligned},2g=${g.gate2Grid},3c=${g.gate3Colors},4q=${g.gate4Quality}] " +
                     "grid=${gm?.validBoundaries ?: -1}/12 std=${"%.1f".format(gm?.meanCoreLabStd ?: -1.0)} " +
@@ -214,6 +269,7 @@ class CubeFaceAnalyzer(
         }
         return fb.copy(
             trackedQuadPreviewNorm = previewNormQuad,
+            trackedFaces = mappedOverlays,
             processingTimeMs = elapsedMs
         )
     }

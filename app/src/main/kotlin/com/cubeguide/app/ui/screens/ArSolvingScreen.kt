@@ -6,19 +6,21 @@ import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,12 +35,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Replay
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -62,7 +70,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -71,10 +85,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.data.UserPreferences
+import com.cubeguide.app.model.CubeColor
+import com.cubeguide.app.model.UnifiedMoveInstruction
 import com.cubeguide.app.render.ArArrowOverlayView
 import com.cubeguide.app.render.CurvedArrowOverlayRenderer
 import com.cubeguide.app.render.InteractiveCube3D
@@ -90,6 +107,8 @@ import com.cubeguide.app.vision.tracking.TrackingStatus
 import com.cubeguide.app.vision.tracking.VerificationState
 import java.util.concurrent.Executors
 
+private val WholeCubeEmerald = Color(0xFF2DD4BF)
+
 @Composable
 fun ArSolvingScreen(
     state: ArSolvingUiState,
@@ -102,7 +121,10 @@ fun ArSolvingScreen(
     onNext: () -> Unit,
     onRestartSolve: () -> Unit,
     onShowUndoArrow: () -> Unit,
+    onToggleObservedWrongCube: () -> Unit,
     onReplanWrongMove: () -> Unit,
+    onOpenOrientationAssistant: () -> Unit,
+    onConfirmOrientationHeld: () -> Unit,
     onRecalibrate: () -> Unit,
     onRescan: () -> Unit,
     onExit: () -> Unit
@@ -120,6 +142,12 @@ fun ArSolvingScreen(
     var cameraUnavailable by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
 
+    // Interactive 3D instruction cube controls
+    var slowMotion by remember { mutableStateOf(false) }
+    var replayNonce by remember { mutableIntStateOf(0) }
+    var viewAnglesTrigger by remember { mutableStateOf<Pair<Int, Pair<Float, Float>>?>(null) }
+    var viewResetCounter by remember { mutableIntStateOf(0) }
+
     val latestState by rememberUpdatedState(state)
     val latestThermal by rememberUpdatedState(thermalState)
     val latestProfile by rememberUpdatedState(colorProfile)
@@ -131,22 +159,61 @@ fun ArSolvingScreen(
         }
     }
 
-    val viewMove = state.displayedViewMove
-    val rotatedDisplayCube = remember(state.currentCanonicalState, state.verification.activeOrientation) {
+    // Single Source of Truth instruction model shared by AR overlay, 3D tutor cube, and HUD
+    val activeInstruction = remember(
+        state.currentStepIndex,
+        state.verification.activeOrientation.id,
+        state.displayedViewMove,
+        state.showWrongMoveCorrectionArrow,
+        state.moves.size
+    ) {
+        state.activeInstruction
+    }
+    val orientationInstruction = remember(
+        state.currentStepIndex,
+        state.verification.activeOrientation.id,
+        state.moves.size
+    ) {
+        state.orientationCorrectionInstruction
+    }
+
+    val rotatedExpectedCube = remember(state.currentCanonicalState, state.verification.activeOrientation) {
         state.verification.activeOrientation.applyToState(state.currentCanonicalState)
     }
-    val targetCenterColor = remember(rotatedDisplayCube, viewMove) {
-        viewMove?.let { rotatedDisplayCube.centerColor(it.face) }
+    val rotatedObservedWrongCube = remember(state.verification.observedWrongCubeState, state.verification.activeOrientation) {
+        state.verification.observedWrongCubeState?.let {
+            state.verification.activeOrientation.applyToState(it)
+        }
     }
 
-    val isTrackingLocked = state.trackingStatus == TrackingStatus.LOCKED_6DOF && !cameraUnavailable
-    val showExpandedFallback = !isTrackingLocked || state.verification.isHiddenBackFace || !hasCameraPermission
-    val miniCubeSize by animateDpAsState(
-        targetValue = if (showExpandedFallback) 118.dp else 72.dp,
-        label = "miniCubeSize"
-    )
+    val observedWrongCube = if (state.verification.state == VerificationState.WRONG_MOVE && state.showObservedWrongCube) {
+        rotatedObservedWrongCube
+    } else {
+        null
+    }
+    val showingObservedWrong = observedWrongCube != null
+    val displayedTutorCube = observedWrongCube ?: rotatedExpectedCube
+    val displayedTutorMove = if (showingObservedWrong) null else activeInstruction.viewMove
 
-    LaunchedEffect(isTrackingLocked, state.isPaused) {
+    val isTrackingLocked = state.trackingStatus == TrackingStatus.LOCKED_6DOF && !cameraUnavailable
+    val isLiveCameraAvailable = hasCameraPermission && !cameraUnavailable
+
+    // Automatically orient the 3D instruction cube to the clearest viewing angle for each move
+    LaunchedEffect(
+        state.currentStepIndex,
+        activeInstruction.viewMove,
+        state.showOrientationAssistant
+    ) {
+        viewResetCounter += 1
+        val targetAngles = if (state.showOrientationAssistant) {
+            orientationInstruction.optimal3DYawDeg to orientationInstruction.optimal3DPitchDeg
+        } else {
+            activeInstruction.optimal3DYawDeg to activeInstruction.optimal3DPitchDeg
+        }
+        viewAnglesTrigger = viewResetCounter to targetAngles
+    }
+
+    LaunchedEffect(isTrackingLocked, state.isPaused, state.showOrientationAssistant) {
         if (!isTrackingLocked) {
             arOverlayRenderer.trackingLocked = false
         }
@@ -157,10 +224,16 @@ fun ArSolvingScreen(
             .fillMaxSize()
             .background(CubeGuideColors.BgBase)
     ) {
-        // Layer 1: Full-bleed live CameraX viewfinder (unobstructed ~70% stage)
-        if (hasCameraPermission && !cameraUnavailable) {
+        // =========================================================================
+        // LAYER 1: Live Full-Bleed CameraX Preview (1x lens, matched 16:9 streams)
+        // =========================================================================
+        if (isLiveCameraAvailable) {
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        tracker.updatePreviewViewport(coords.size.width, coords.size.height)
+                    },
                 factory = { ctx ->
                     val previewView = PreviewView(ctx).apply {
                         implementationMode = PreviewView.ImplementationMode.PERFORMANCE
@@ -170,19 +243,25 @@ fun ArSolvingScreen(
                     providerFuture.addListener({
                         try {
                             val provider = providerFuture.get()
-                            val preview = Preview.Builder().build().also {
-                                it.surfaceProvider = previewView.surfaceProvider
-                            }
-                            val resSelector = ResolutionSelector.Builder()
+                            val aspectSelector = ResolutionSelector.Builder()
+                                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                                .build()
+                            val preview = Preview.Builder()
+                                .setResolutionSelector(aspectSelector)
+                                .build()
+                                .also { it.surfaceProvider = previewView.surfaceProvider }
+
+                            val analysisSelector = ResolutionSelector.Builder()
+                                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                                 .setResolutionStrategy(
                                     ResolutionStrategy(
-                                        Size(640, 480),
+                                        Size(960, 540),
                                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                                     )
                                 )
                                 .build()
                             val analysis = ImageAnalysis.Builder()
-                                .setResolutionSelector(resSelector)
+                                .setResolutionSelector(analysisSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                                 .build()
@@ -190,18 +269,19 @@ fun ArSolvingScreen(
                             analysis.setAnalyzer(cvExecutor) { imageProxy ->
                                 try {
                                     val st = latestState
-                                    if (!st.isPaused) {
+                                    if (!st.isPaused || st.showOrientationAssistant) {
                                         val intervalMs = when {
                                             st.trackingStatus == TrackingStatus.LOCKED_6DOF ->
                                                 latestThermal.tier.cvIntervalMs
                                             else ->
-                                                latestThermal.tier.cvIntervalMs.coerceAtLeast(66L) // ~15 Hz searching
+                                                latestThermal.tier.cvIntervalMs.coerceAtLeast(66L)
                                         }
                                         val pose = tracker.processFrame(
                                             image = imageProxy,
                                             rawIntrinsics = cameraIntrinsics,
                                             expectedState = st.currentCanonicalState,
                                             colorProfile = latestProfile,
+                                            targetMove = st.currentCanonicalMove,
                                             targetIntervalMs = intervalMs
                                         )
                                         if (pose != null) {
@@ -231,7 +311,7 @@ fun ArSolvingScreen(
                                 cam.cameraControl.setZoomRatio(1.0f)
                             } catch (_: Throwable) {
                             }
-                            cameraIntrinsics = Camera2InteropHelper.inspectCamera(cam, 640, 480).intrinsics
+                            cameraIntrinsics = Camera2InteropHelper.inspectCamera(cam, 960, 540).intrinsics
                         } catch (_: Throwable) {
                             cameraUnavailable = true
                         }
@@ -240,28 +320,92 @@ fun ArSolvingScreen(
                 }
             )
 
-            // Layer 2: Transparent OpenGL ES 3.0 Depth-Occluded 3D Curved Arrow Overlay
+            // =========================================================================
+            // LAYER 2A: Live Tracked Cube Outline (rendered ONLY when 6-DoF is locked)
+            // =========================================================================
+            val quadNorm = state.trackedQuadPreviewNorm
+            if (isTrackingLocked && quadNorm != null && quadNorm.size == 4) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val path = Path().apply {
+                        val p0 = Offset(quadNorm[0].x * size.width, quadNorm[0].y * size.height)
+                        moveTo(p0.x, p0.y)
+                        for (i in 1..3) {
+                            lineTo(quadNorm[i].x * size.width, quadNorm[i].y * size.height)
+                        }
+                        close()
+                    }
+                    val strokeColor = when {
+                        state.showOrientationAssistant -> WholeCubeEmerald
+                        state.showWrongMoveCorrectionArrow -> CubeGuideColors.WarningAmber
+                        else -> CubeGuideColors.AccentCyan
+                    }
+                    drawPath(
+                        path = path,
+                        color = strokeColor.copy(alpha = 0.72f),
+                        style = Stroke(
+                            width = 2.5.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                    for (pt in quadNorm) {
+                        drawCircle(
+                            color = strokeColor,
+                            radius = 4.dp.toPx(),
+                            center = Offset(pt.x * size.width, pt.y * size.height)
+                        )
+                    }
+                }
+            }
+
+            // =========================================================================
+            // LAYER 2B: Transparent OpenGL ES 3.0 AR Target-Face Highlight + 3D Arrow
+            // =========================================================================
             ArArrowOverlayView(
                 renderer = arOverlayRenderer,
-                currentViewMove = viewMove,
+                currentViewMove = if (state.showOrientationAssistant) null else activeInstruction.viewMove,
+                currentWholeCubeRotation = if (state.showOrientationAssistant) {
+                    orientationInstruction.wholeCubeRotation
+                } else {
+                    null
+                },
                 isCorrectionMove = state.showWrongMoveCorrectionArrow,
-                isPaused = state.isPaused,
+                isPaused = state.isPaused && !state.showOrientationAssistant,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            // Honest full-stage 3D synchronized fallback when camera permission/hardware absent
-            InteractiveCube3D(
-                cubeState = rotatedDisplayCube,
-                animatedMove = viewMove,
-                animationPaused = state.isPaused,
-                showColorblindGlyphs = preferences.colorblindSymbols,
+            // Honest full-stage 3D synchronized stage when camera hardware/permission is absent
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 90.dp, bottom = 220.dp)
-            )
+                    .padding(top = 104.dp, bottom = 240.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                InteractiveCube3D(
+                    cubeState = displayedTutorCube,
+                    animatedMove = if (state.showOrientationAssistant) null else displayedTutorMove,
+                    animatedWholeCubeRotation = if (state.showOrientationAssistant) {
+                        orientationInstruction.wholeCubeRotation
+                    } else {
+                        null
+                    },
+                    highlightTargetFace = if (state.showOrientationAssistant) null else displayedTutorMove?.face,
+                    highlightFrontAndTopCenters = state.showOrientationAssistant,
+                    isCorrectionMove = state.showWrongMoveCorrectionArrow,
+                    slowMotion = slowMotion,
+                    replayNonce = replayNonce,
+                    animationPaused = state.isPaused && !state.showOrientationAssistant,
+                    showColorblindGlyphs = preferences.colorblindSymbols,
+                    viewAnglesTrigger = viewAnglesTrigger,
+                    targetViewportFill = 0.58f,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
-        // Layer 3: Top Translucent Scrim Header + Progress + Status + Recovery Banners
+        // =========================================================================
+        // LAYER 3: Top Translucent Progress HUD + Status Strip + Recovery Banners
+        // =========================================================================
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -285,7 +429,7 @@ fun ArSolvingScreen(
                     ) {
                         IconButton(
                             onClick = { showExitConfirm = true },
-                            modifier = Modifier.size(44.dp)
+                            modifier = Modifier.size(40.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Close,
@@ -299,9 +443,18 @@ fun ArSolvingScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = "Move ${state.currentStepIndex + 1} of ${state.totalSteps}",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = CubeGuideColors.TextPrimary
+                                text = "Step ${state.currentStepIndex + 1} of ${state.totalSteps}",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = CubeGuideColors.TextPrimary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = "${state.completedSteps} done • ${state.remainingSteps} left",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CubeGuideColors.TextMuted,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             Spacer(Modifier.height(4.dp))
                             val progress = if (state.totalSteps > 0) {
@@ -312,19 +465,29 @@ fun ArSolvingScreen(
                                 color = CubeGuideColors.AccentCyan,
                                 trackColor = CubeGuideColors.Surface2,
                                 modifier = Modifier
-                                    .fillMaxWidth(0.78f)
+                                    .fillMaxWidth(0.86f)
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(2.dp))
                             )
                         }
 
-                        Row {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = onOpenOrientationAssistant,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ViewInAr,
+                                    contentDescription = "How to hold cube",
+                                    tint = if (state.showOrientationAssistant) WholeCubeEmerald else CubeGuideColors.AccentCyan
+                                )
+                            }
                             IconButton(
                                 onClick = {
                                     tracker.reset()
                                     onRecalibrate()
                                 },
-                                modifier = Modifier.size(44.dp)
+                                modifier = Modifier.size(40.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.CenterFocusStrong,
@@ -332,31 +495,44 @@ fun ArSolvingScreen(
                                     tint = CubeGuideColors.TextPrimary
                                 )
                             }
-                            TextButton(onClick = onRescan) {
-                                Text("Rescan", color = CubeGuideColors.TextSecondary)
+                            TextButton(
+                                onClick = onRescan,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text("Rescan", color = CubeGuideColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
 
-                    // Compact Honest Tracking Status & Thermal Status Strip
+                    // Single-line honest tracking + orientation status bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .clickable(onClick = onOpenOrientationAssistant),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val (dotColor, statusText) = when {
-                            cameraUnavailable || !hasCameraPermission ->
-                                CubeGuideColors.WarningAmber to "3D Fallback Mode (No Camera)"
-                            state.verification.isHiddenBackFace ->
-                                CubeGuideColors.WarningAmber to "Back Face — Tap Next After Turning"
+                            !isLiveCameraAvailable ->
+                                CubeGuideColors.WarningAmber to "3D Guide Active — Camera Unavailable"
+                            state.showOrientationAssistant ->
+                                WholeCubeEmerald to "Positioning Cube — Point Cube at Camera"
+                            state.verification.state == VerificationState.WRONG_MOVE ->
+                                CubeGuideColors.WarningAmber to "Wrong Turn Detected — Paused for Recovery"
+                            state.verification.state == VerificationState.DESYNCHRONIZED ->
+                                CubeGuideColors.WarningAmber to "Orientation Uncertain — Tap to Position Cube"
+                            activeInstruction.isHiddenBackFace ->
+                                CubeGuideColors.WarningAmber to "Back Face Turn — Follow 3D Guide & Tap Next"
                             isTrackingLocked ->
-                                CubeGuideColors.SuccessGreen to "6-DoF AR Tracking Locked"
+                                CubeGuideColors.SuccessGreen to "AR Locked • Orientation Matched"
                             else ->
-                                CubeGuideColors.TextSecondary to "3D Fallback — Center Cube for AR"
+                                CubeGuideColors.AccentCyan to "Show cube for AR • 3D guide ready"
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)
@@ -367,19 +543,23 @@ fun ArSolvingScreen(
                             Text(
                                 text = statusText,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = CubeGuideColors.TextSecondary
+                                color = CubeGuideColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "${state.remainingSteps} left • ${formatDurationCompact(state.elapsedMs)}",
+                            text = formatDurationCompact(state.elapsedMs),
                             style = MaterialTheme.typography.labelMedium,
-                            color = CubeGuideColors.TextMuted
+                            color = CubeGuideColors.TextMuted,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
 
-            // Thermal advisory banner (only when device actually heats up)
             if (thermalState.advisoryMessage != null) {
                 Surface(
                     color = CubeGuideColors.HudScrim,
@@ -387,27 +567,30 @@ fun ArSolvingScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = thermalState.advisoryMessage,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = CubeGuideColors.WarningAmber,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
             }
 
-            // Non-blocking Wrong-Move / Desync Recovery Banner
+            // Wrong-Move / Desync Recovery Banner (pauses auto-advance, compares Observed vs Expected)
             val verState = state.verification.state
-            AnimatedVisibility(visible = verState == VerificationState.WRONG_MOVE || verState == VerificationState.DESYNCHRONIZED) {
+            AnimatedVisibility(
+                visible = !state.showOrientationAssistant &&
+                    (verState == VerificationState.WRONG_MOVE || verState == VerificationState.DESYNCHRONIZED)
+            ) {
                 Surface(
                     color = CubeGuideColors.HudScrim,
                     border = BorderStroke(1.5.dp, CubeGuideColors.WarningAmber),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -420,43 +603,85 @@ fun ArSolvingScreen(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = state.verification.userMessage.ifBlank {
-                                    if (verState == VerificationState.WRONG_MOVE) "Wrong turn detected" else "Cube state desynchronized"
+                                    if (verState == VerificationState.WRONG_MOVE) {
+                                        "Wrong turn detected — solve paused"
+                                    } else {
+                                        "Cube orientation doesn't match this step"
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                 color = CubeGuideColors.TextPrimary
                             )
                         }
                         Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             if (verState == VerificationState.WRONG_MOVE && state.verification.undoCorrectionMove != null) {
                                 OutlinedButton(
                                     onClick = onShowUndoArrow,
                                     border = BorderStroke(1.dp, CubeGuideColors.WarningAmber),
-                                    shape = RoundedCornerShape(18.dp)
+                                    shape = RoundedCornerShape(18.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
                                     Text(
                                         "Undo (${state.verification.undoCorrectionMove.notation})",
-                                        color = CubeGuideColors.WarningAmber
+                                        color = CubeGuideColors.WarningAmber,
+                                        style = MaterialTheme.typography.labelMedium
                                     )
                                 }
                                 Button(
                                     onClick = onReplanWrongMove,
                                     enabled = !state.isReplanning,
                                     shape = RoundedCornerShape(18.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = CubeGuideColors.AccentCyan,
                                         contentColor = CubeGuideColors.AccentCyanInk
                                     )
                                 ) {
-                                    Text(if (state.isReplanning) "Replanning..." else "Replan Now")
+                                    Text(
+                                        if (state.isReplanning) "Replanning..." else "Replan Now",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                                    )
+                                }
+                                if (rotatedObservedWrongCube != null) {
+                                    OutlinedButton(
+                                        onClick = onToggleObservedWrongCube,
+                                        border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
+                                        shape = RoundedCornerShape(18.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            if (showingObservedWrong) "Expected 3D" else "Observed 3D",
+                                            color = CubeGuideColors.TextPrimary,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
                                 }
                             } else {
+                                Button(
+                                    onClick = onOpenOrientationAssistant,
+                                    shape = RoundedCornerShape(18.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = WholeCubeEmerald,
+                                        contentColor = CubeGuideColors.AccentCyanInk
+                                    )
+                                ) {
+                                    Text(
+                                        "Position Cube",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                                    )
+                                }
                                 OutlinedButton(
                                     onClick = onPrevious,
                                     border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
-                                    shape = RoundedCornerShape(18.dp)
+                                    shape = RoundedCornerShape(18.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Step Back", color = CubeGuideColors.TextPrimary)
+                                    Text("Step Back", color = CubeGuideColors.TextPrimary, style = MaterialTheme.typography.labelMedium)
                                 }
                                 OutlinedButton(
                                     onClick = {
@@ -464,9 +689,10 @@ fun ArSolvingScreen(
                                         onRecalibrate()
                                     },
                                     border = BorderStroke(1.dp, CubeGuideColors.AccentCyan),
-                                    shape = RoundedCornerShape(18.dp)
+                                    shape = RoundedCornerShape(18.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Quick Resync", color = CubeGuideColors.AccentCyan)
+                                    Text("Resync", color = CubeGuideColors.AccentCyan, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
@@ -475,230 +701,56 @@ fun ArSolvingScreen(
             }
         }
 
-        // Layer 4: Bottom Frosted Instruction & Thumb-Zone Transport HUD
-        Surface(
-            color = CubeGuideColors.HudScrim,
-            border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-        ) {
-            Column(
+        // =========================================================================
+        // LAYER 4: Bottom Beginner Visual Tutor Panel OR Dedicated Orientation Sheet
+        // (Only one zOrderOnTop 3D GLSurfaceView is mounted at a time)
+        // =========================================================================
+        if (state.showOrientationAssistant) {
+            OrientationAssistantPanel(
+                instruction = orientationInstruction,
+                referenceCube = rotatedExpectedCube,
+                showColorblindGlyphs = preferences.colorblindSymbols,
+                isLiveCameraAvailable = isLiveCameraAvailable,
+                slowMotion = slowMotion,
+                replayNonce = replayNonce,
+                viewAnglesTrigger = viewAnglesTrigger,
+                onReplay = { replayNonce += 1 },
+                onToggleSlow = { slowMotion = !slowMotion },
+                onConfirmHeld = onConfirmOrientationHeld,
                 modifier = Modifier
-                    .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 14.dp)
-            ) {
-                // Hero Notation + Plain-Language Instruction + Synchronized 3D Mini-Cube
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = viewMove?.let {
-                                "Move ${state.currentStepIndex + 1} of ${state.totalSteps}: ${it.notation}, ${it.plainLanguageInstruction()}"
-                            } ?: ""
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // 48sp Bold Tabular Monospace Move Glyph
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = viewMove?.notation ?: "✓",
-                            style = MaterialTheme.typography.displayLarge,
-                            color = if (state.showWrongMoveCorrectionArrow) {
-                                CubeGuideColors.WarningAmber
-                            } else {
-                                CubeGuideColors.TextPrimary
-                            }
-                        )
-                        if (viewMove?.isHalfTurn == true) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = CubeGuideColors.AccentCyan.copy(alpha = 0.22f)
-                            ) {
-                                Text(
-                                    text = "2×",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CubeGuideColors.AccentCyan,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    // Plain-language instruction + physical center color anchor
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.showWrongMoveCorrectionArrow && viewMove != null) {
-                                "Undo: ${viewMove.plainLanguageInstruction()}"
-                            } else {
-                                viewMove?.plainLanguageInstruction() ?: "Complete"
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = CubeGuideColors.TextPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        if (targetCenterColor != null) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(targetCenterColor.argbHex))
-                                        .border(0.5.dp, Color.White.copy(alpha = 0.5f), CircleShape)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "${targetCenterColor.displayName} center",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = CubeGuideColors.TextSecondary
-                                )
-                            }
-                        }
-                        if (state.verification.userMessage.isNotBlank() &&
-                            state.verification.state != VerificationState.WRONG_MOVE
-                        ) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = state.verification.userMessage,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CubeGuideColors.AccentCyan,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    // Synchronized 3D Mini-Cube (always shows live animated move; expands on fallback/Back face)
-                    if (hasCameraPermission && !cameraUnavailable) {
-                        Box(
-                            modifier = Modifier
-                                .size(miniCubeSize)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(CubeGuideColors.Surface1)
-                                .border(
-                                    1.dp,
-                                    if (showExpandedFallback) CubeGuideColors.AccentCyan else CubeGuideColors.BorderSubtle,
-                                    RoundedCornerShape(14.dp)
-                                )
-                        ) {
-                            InteractiveCube3D(
-                                cubeState = rotatedDisplayCube,
-                                animatedMove = viewMove,
-                                animationPaused = state.isPaused,
-                                showColorblindGlyphs = preferences.colorblindSymbols,
-                                interactive = true,
-                                targetViewportFill = 0.72f,
-                                backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                    }
-                }
-
-                // Pause Overlay Action Row (keeps Restart safely out of accidental taps)
-                AnimatedVisibility(visible = state.isPaused) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onRestartSolve,
-                            shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
-                            modifier = Modifier.weight(1f).height(44.dp)
-                        ) {
-                            Icon(Icons.Outlined.Refresh, contentDescription = null, tint = CubeGuideColors.TextPrimary, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Restart Solve", color = CubeGuideColors.TextPrimary)
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                // Thumb-Zone Transport Controls: Previous (56dp), Pause/Resume (56dp), Next (1.5x widened Cyan)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(28.dp),
-                        color = CubeGuideColors.Surface2,
-                        border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .clickable(enabled = state.currentStepIndex > 0, onClick = onPrevious)
-                            .semantics { contentDescription = "Previous move" }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Outlined.SkipPrevious,
-                                contentDescription = null,
-                                tint = if (state.currentStepIndex > 0) CubeGuideColors.TextPrimary else CubeGuideColors.TextMuted,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(28.dp),
-                        color = if (state.isPaused) CubeGuideColors.WarningAmber.copy(alpha = 0.2f) else CubeGuideColors.Surface2,
-                        border = BorderStroke(
-                            1.dp,
-                            if (state.isPaused) CubeGuideColors.WarningAmber else CubeGuideColors.BorderSubtle
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .clickable(onClick = onTogglePause)
-                            .semantics { contentDescription = if (state.isPaused) "Resume guidance" else "Pause guidance" }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (state.isPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                                contentDescription = null,
-                                tint = if (state.isPaused) CubeGuideColors.WarningAmber else CubeGuideColors.TextPrimary,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = onNext,
-                        shape = RoundedCornerShape(28.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = CubeGuideColors.AccentCyan,
-                            contentColor = CubeGuideColors.AccentCyanInk
-                        ),
-                        modifier = Modifier
-                            .weight(1.6f)
-                            .height(56.dp)
-                            .semantics {
-                                contentDescription = if (state.currentStepIndex + 1 >= state.totalSteps) "Complete solve" else "Next move"
-                            }
-                    ) {
-                        Text(
-                            text = if (state.currentStepIndex + 1 >= state.totalSteps) "Finish" else "Next",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Outlined.SkipNext,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+            )
+        } else {
+            BeginnerTutorBottomPanel(
+                state = state,
+                instruction = activeInstruction,
+                tutorCube = displayedTutorCube,
+                tutorMove = displayedTutorMove,
+                showingObservedWrong = showingObservedWrong,
+                isLiveCameraAvailable = isLiveCameraAvailable,
+                isTrackingLocked = isTrackingLocked,
+                showColorblindGlyphs = preferences.colorblindSymbols,
+                slowMotion = slowMotion,
+                replayNonce = replayNonce,
+                viewAnglesTrigger = viewAnglesTrigger,
+                onReplay = { replayNonce += 1 },
+                onToggleSlow = { slowMotion = !slowMotion },
+                onResetView = {
+                    viewResetCounter += 1
+                    viewAnglesTrigger = viewResetCounter to (
+                        activeInstruction.optimal3DYawDeg to activeInstruction.optimal3DPitchDeg
+                    )
+                },
+                onOpenOrientationAssistant = onOpenOrientationAssistant,
+                onPrevious = onPrevious,
+                onTogglePause = onTogglePause,
+                onNext = onNext,
+                onRestartSolve = onRestartSolve,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+            )
         }
     }
 
@@ -734,4 +786,703 @@ fun ArSolvingScreen(
             }
         )
     }
+}
+
+@Composable
+private fun BeginnerTutorBottomPanel(
+    state: ArSolvingUiState,
+    instruction: UnifiedMoveInstruction,
+    tutorCube: com.cubeguide.app.model.CubeState,
+    tutorMove: com.cubeguide.app.model.CubeMove?,
+    showingObservedWrong: Boolean,
+    isLiveCameraAvailable: Boolean,
+    isTrackingLocked: Boolean,
+    showColorblindGlyphs: Boolean,
+    slowMotion: Boolean,
+    replayNonce: Int,
+    viewAnglesTrigger: Pair<Int, Pair<Float, Float>>?,
+    onReplay: () -> Unit,
+    onToggleSlow: () -> Unit,
+    onResetView: () -> Unit,
+    onOpenOrientationAssistant: () -> Unit,
+    onPrevious: () -> Unit,
+    onTogglePause: () -> Unit,
+    onNext: () -> Unit,
+    onRestartSolve: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = CubeGuideColors.HudScrim,
+        border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            // Level 1: Primary Plain-Language Action + Level 3: Small Secondary Notation Badge
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        liveRegion = LiveRegionMode.Polite
+                        contentDescription = "Step ${instruction.stepNumber} of ${instruction.totalSteps}: ${instruction.primaryInstruction}"
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = instruction.primaryInstruction,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 25.sp
+                        ),
+                        color = if (state.showWrongMoveCorrectionArrow) {
+                            CubeGuideColors.WarningAmber
+                        } else {
+                            CubeGuideColors.TextPrimary
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (instruction.targetCenterColor != null) {
+                            ColorSwatchDot(instruction.targetCenterColor)
+                        }
+                        Text(
+                            text = instruction.touchAndDirectionDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CubeGuideColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Level 3: Supplementary compact notation badge (never primary!)
+                if (instruction.supplementaryNotation.isNotEmpty()) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CubeGuideColors.Surface2,
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.showWrongMoveCorrectionArrow) {
+                                    CubeGuideColors.WarningAmber.copy(alpha = 0.7f)
+                                } else {
+                                    CubeGuideColors.BorderInteractive
+                                }
+                            )
+                        ) {
+                            Text(
+                                text = instruction.supplementaryNotation,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (state.showWrongMoveCorrectionArrow) {
+                                    CubeGuideColors.WarningAmber
+                                } else {
+                                    CubeGuideColors.AccentCyan
+                                },
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                        if (instruction.isHalfTurn) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = "180°",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = CubeGuideColors.AccentCyan
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            // Holding orientation quick reference bar (tappable to open Orientation Assistant)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CubeGuideColors.Surface1,
+                border = BorderStroke(
+                    1.dp,
+                    if (isTrackingLocked) CubeGuideColors.SuccessGreen.copy(alpha = 0.35f)
+                    else CubeGuideColors.BorderSubtle
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenOrientationAssistant)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        ColorSwatchDot(instruction.expectedFrontColor)
+                        Text(
+                            text = "Front: ${instruction.expectedFrontColor.displayName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CubeGuideColors.TextPrimary,
+                            maxLines = 1
+                        )
+                        Text("•", color = CubeGuideColors.TextMuted)
+                        ColorSwatchDot(instruction.expectedTopColor)
+                        Text(
+                            text = "Top: ${instruction.expectedTopColor.displayName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CubeGuideColors.TextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = if (isTrackingLocked) "Matched" else "Hold guide",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = if (isTrackingLocked) CubeGuideColors.SuccessGreen else WholeCubeEmerald
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Dedicated Persistent Interactive 3D Instruction Cube + Beginner Controls
+            if (isLiveCameraAvailable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(146.dp)
+                            .height(132.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(CubeGuideColors.Surface1)
+                            .border(
+                                1.2.dp,
+                                when {
+                                    showingObservedWrong -> CubeGuideColors.WarningAmber
+                                    instruction.isHiddenBackFace -> CubeGuideColors.WarningAmber.copy(alpha = 0.7f)
+                                    else -> CubeGuideColors.AccentCyan.copy(alpha = 0.55f)
+                                },
+                                RoundedCornerShape(16.dp)
+                            )
+                    ) {
+                        InteractiveCube3D(
+                            cubeState = tutorCube,
+                            animatedMove = tutorMove,
+                            highlightTargetFace = tutorMove?.face,
+                            isCorrectionMove = state.showWrongMoveCorrectionArrow,
+                            slowMotion = slowMotion,
+                            replayNonce = replayNonce,
+                            animationPaused = state.isPaused,
+                            showColorblindGlyphs = showColorblindGlyphs,
+                            interactive = true,
+                            targetViewportFill = 0.72f,
+                            zOrderOnTop = true,
+                            viewAnglesTrigger = viewAnglesTrigger,
+                            backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        // Subtle state tag inside top corner of 3D tutor box
+                        Surface(
+                            color = CubeGuideColors.BgBase.copy(alpha = 0.78f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    showingObservedWrong -> "Observed"
+                                    slowMotion -> "3D • 0.45×"
+                                    else -> "3D Demo"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (showingObservedWrong) CubeGuideColors.WarningAmber else CubeGuideColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    // Beginner 3D Demonstration Controls
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            TutorControlChip(
+                                icon = Icons.Outlined.Replay,
+                                label = "Replay",
+                                active = false,
+                                onClick = onReplay,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TutorControlChip(
+                                icon = Icons.Outlined.Speed,
+                                label = if (slowMotion) "Slow On" else "Slow",
+                                active = slowMotion,
+                                onClick = onToggleSlow,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            TutorControlChip(
+                                icon = Icons.Outlined.RestartAlt,
+                                label = "Reset",
+                                active = false,
+                                onClick = onResetView,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TutorControlChip(
+                                icon = Icons.Outlined.ViewInAr,
+                                label = "Position",
+                                active = false,
+                                accentColor = WholeCubeEmerald,
+                                onClick = onOpenOrientationAssistant,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text(
+                            text = "Drag 3D cube to rotate",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CubeGuideColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                // Camera-less 3D stage controls row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TutorControlChip(
+                        icon = Icons.Outlined.Replay,
+                        label = "Replay",
+                        active = false,
+                        onClick = onReplay,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TutorControlChip(
+                        icon = Icons.Outlined.Speed,
+                        label = if (slowMotion) "Slow On" else "Slow",
+                        active = slowMotion,
+                        onClick = onToggleSlow,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TutorControlChip(
+                        icon = Icons.Outlined.RestartAlt,
+                        label = "Reset View",
+                        active = false,
+                        onClick = onResetView,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // Pause Action Row (safe access to Restart Solve)
+            AnimatedVisibility(visible = state.isPaused) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onRestartSolve,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
+                        modifier = Modifier.weight(1f).height(40.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription = null,
+                            tint = CubeGuideColors.TextPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Restart Solve", color = CubeGuideColors.TextPrimary, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Thumb-Zone Transport Bar: Previous | Replay | Pause | Next/Finish
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = CubeGuideColors.Surface2,
+                    border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .height(52.dp)
+                        .clickable(enabled = state.currentStepIndex > 0, onClick = onPrevious)
+                        .semantics { contentDescription = "Previous move" }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.SkipPrevious,
+                            contentDescription = null,
+                            tint = if (state.currentStepIndex > 0) CubeGuideColors.TextPrimary else CubeGuideColors.TextMuted,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = CubeGuideColors.Surface2,
+                    border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .height(52.dp)
+                        .clickable(onClick = onReplay)
+                        .semantics { contentDescription = "Replay animation" }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Outlined.Replay,
+                            contentDescription = null,
+                            tint = CubeGuideColors.TextPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = if (state.isPaused) CubeGuideColors.WarningAmber.copy(alpha = 0.2f) else CubeGuideColors.Surface2,
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.isPaused) CubeGuideColors.WarningAmber else CubeGuideColors.BorderSubtle
+                    ),
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .height(52.dp)
+                        .clickable(onClick = onTogglePause)
+                        .semantics { contentDescription = if (state.isPaused) "Resume guidance" else "Pause guidance" }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (state.isPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                            contentDescription = null,
+                            tint = if (state.isPaused) CubeGuideColors.WarningAmber else CubeGuideColors.TextPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onNext,
+                    shape = RoundedCornerShape(26.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CubeGuideColors.AccentCyan,
+                        contentColor = CubeGuideColors.AccentCyanInk
+                    ),
+                    modifier = Modifier
+                        .weight(1.7f)
+                        .height(52.dp)
+                        .semantics {
+                            contentDescription = if (state.currentStepIndex + 1 >= state.totalSteps) "Complete solve" else "Next move"
+                        }
+                ) {
+                    Text(
+                        text = if (state.currentStepIndex + 1 >= state.totalSteps) "Finish" else "Next",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Outlined.SkipNext,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrientationAssistantPanel(
+    instruction: UnifiedMoveInstruction,
+    referenceCube: com.cubeguide.app.model.CubeState,
+    showColorblindGlyphs: Boolean,
+    isLiveCameraAvailable: Boolean,
+    slowMotion: Boolean,
+    replayNonce: Int,
+    viewAnglesTrigger: Pair<Int, Pair<Float, Float>>?,
+    onReplay: () -> Unit,
+    onToggleSlow: () -> Unit,
+    onConfirmHeld: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = CubeGuideColors.HudScrim,
+        border = BorderStroke(1.5.dp, WholeCubeEmerald.copy(alpha = 0.75f)),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Let's position your cube.",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = CubeGuideColors.TextPrimary
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = WholeCubeEmerald.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, WholeCubeEmerald.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = "Whole Cube",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = WholeCubeEmerald,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            Text(
+                text = instruction.holdingReferenceLine,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = CubeGuideColors.TextPrimary
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Rotate the entire cube in your hands — do not twist any single layer.",
+                style = MaterialTheme.typography.bodySmall,
+                color = WholeCubeEmerald
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            // Highlighted Front & Top Center Color Anchors (actual scanned cube colors!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OrientationAnchorChip(
+                    roleLabel = "Facing You (Front)",
+                    color = instruction.expectedFrontColor,
+                    accentColor = CubeGuideColors.AccentCyan,
+                    modifier = Modifier.weight(1f)
+                )
+                OrientationAnchorChip(
+                    roleLabel = "On Top (Up)",
+                    color = instruction.expectedTopColor,
+                    accentColor = WholeCubeEmerald,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (isLiveCameraAvailable) {
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(196.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(CubeGuideColors.Surface1)
+                        .border(1.dp, WholeCubeEmerald.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                ) {
+                    InteractiveCube3D(
+                        cubeState = referenceCube,
+                        animatedMove = null,
+                        animatedWholeCubeRotation = instruction.wholeCubeRotation,
+                        highlightTargetFace = null,
+                        highlightFrontAndTopCenters = true,
+                        slowMotion = slowMotion,
+                        replayNonce = replayNonce,
+                        animationPaused = false,
+                        showColorblindGlyphs = showColorblindGlyphs,
+                        interactive = true,
+                        targetViewportFill = 0.66f,
+                        zOrderOnTop = true,
+                        viewAnglesTrigger = viewAnglesTrigger,
+                        backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TutorControlChip(
+                    icon = Icons.Outlined.Replay,
+                    label = "Replay",
+                    active = false,
+                    accentColor = WholeCubeEmerald,
+                    onClick = onReplay,
+                    modifier = Modifier.weight(0.75f)
+                )
+                TutorControlChip(
+                    icon = Icons.Outlined.Speed,
+                    label = if (slowMotion) "Slow On" else "Slow",
+                    active = slowMotion,
+                    accentColor = WholeCubeEmerald,
+                    onClick = onToggleSlow,
+                    modifier = Modifier.weight(0.75f)
+                )
+                Button(
+                    onClick = onConfirmHeld,
+                    shape = RoundedCornerShape(24.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = WholeCubeEmerald,
+                        contentColor = CubeGuideColors.AccentCyanInk
+                    ),
+                    modifier = Modifier
+                        .weight(1.5f)
+                        .height(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "I'm Holding It",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrientationAnchorChip(
+    roleLabel: String,
+    color: CubeColor,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CubeGuideColors.Surface1,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(color.argbHex))
+                    .border(1.dp, Color.White.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
+            )
+            Column {
+                Text(
+                    text = roleLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CubeGuideColors.TextSecondary,
+                    maxLines = 1
+                )
+                Text(
+                    text = "${color.displayName} center",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = CubeGuideColors.TextPrimary,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TutorControlChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentColor: Color = CubeGuideColors.AccentCyan
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) accentColor.copy(alpha = 0.18f) else CubeGuideColors.Surface2,
+        border = BorderStroke(
+            1.dp,
+            if (active) accentColor else CubeGuideColors.BorderSubtle
+        ),
+        modifier = modifier
+            .height(40.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) accentColor else CubeGuideColors.TextPrimary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) accentColor else CubeGuideColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchDot(color: CubeColor) {
+    Box(
+        modifier = Modifier
+            .size(11.dp)
+            .clip(CircleShape)
+            .background(Color(color.argbHex))
+            .border(0.7.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+    )
 }

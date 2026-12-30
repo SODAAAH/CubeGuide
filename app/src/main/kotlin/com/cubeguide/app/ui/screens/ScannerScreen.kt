@@ -18,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FlashOff
 import androidx.compose.material.icons.outlined.FlashOn
@@ -73,21 +75,22 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.model.CubeColor
-import com.cubeguide.app.model.Face
 import com.cubeguide.app.system.ThermalStateSnapshot
 import com.cubeguide.app.system.ThermalTier
 import com.cubeguide.app.ui.ScannerUiState
 import com.cubeguide.app.ui.theme.CubeGuideColors
 import com.cubeguide.app.vision.camera.Camera2InteropHelper
-import com.cubeguide.app.vision.camera.NormPoint
-import com.cubeguide.app.vision.color.FaceLabObservation
 import com.cubeguide.app.vision.tracking.CubeFaceAnalyzer
 import com.cubeguide.app.vision.tracking.CubeScanPipeline
+import com.cubeguide.app.vision.tracking.FaceOverlayStatus
 import com.cubeguide.app.vision.tracking.ManualCaptureDecision
+import com.cubeguide.app.vision.tracking.ObservedFaceAdjacency
 import com.cubeguide.app.vision.tracking.ProjectiveTransform
 import com.cubeguide.app.vision.tracking.Pt2D
+import com.cubeguide.app.vision.tracking.RegisteredFaceRecord
 import com.cubeguide.app.vision.tracking.ScanFrameFeedback
 import com.cubeguide.app.vision.tracking.ScannerState
+import com.cubeguide.app.vision.tracking.TrackedFaceOverlay
 import java.util.concurrent.Executors
 import kotlin.math.hypot
 
@@ -98,10 +101,13 @@ fun ScannerScreen(
     showColorblindGlyphs: Boolean,
     onHardwareInfo: (String) -> Unit,
     onAeAwbLocked: (Boolean) -> Unit,
-    onFrameFeedback: (ScanFrameFeedback) -> Unit,
+    onFrameFeedback: (ScanFrameFeedback, List<ObservedFaceAdjacency>) -> Unit,
     onToggleTorch: () -> Unit,
-    onRescanFace: () -> Unit,
-    onManualCaptureAccepted: (FaceLabObservation) -> Unit,
+    onSelectSlotToRescan: (Int) -> Unit,
+    onCancelSlotRescan: () -> Unit,
+    onUndoLastFace: () -> Unit,
+    onResetAllFaces: () -> Unit,
+    onManualRecordCaptured: (RegisteredFaceRecord, List<ObservedFaceAdjacency>) -> Unit,
     onManualCaptureRejected: (String) -> Unit,
     onOpenManualSetup: () -> Unit,
     onClose: () -> Unit
@@ -135,20 +141,32 @@ fun ScannerScreen(
         return
     }
 
-    val analyzer = remember { CubeFaceAnalyzer(autoHoldMs = 460L) }
+    val analyzer = remember { CubeFaceAnalyzer(autoHoldMs = 440L, orderIndependentMode = true) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
     val latestThermal by rememberUpdatedState(thermalState)
+    val latestReconstructing by rememberUpdatedState(state.isReconstructing)
 
-    // Require genuine face transition whenever advancing after a captured face
-    LaunchedEffect(state.activeFace, state.capturedCount, state.singleRescanFace) {
-        val requireTransition = state.capturedCount > 0 && state.singleRescanFace == null
-        analyzer.setTargetFace(state.activeFace, requireTransitionFromPrevious = requireTransition)
+    // Restore previously captured faces when returning from VerificationScreen for single-face rescan
+    LaunchedEffect(Unit) {
+        if (state.registeredFaces.isNotEmpty() || state.rescanningSlotId != null) {
+            analyzer.restoreRegistry(state.registeredFaces.values, state.rescanningSlotId)
+        }
     }
 
-    // Lock hardware AE & AWB once Face 1 is captured so chromatic drift never skews Faces 2-6
+    // Keep analyzer's targeted single-face rescan slot synchronized with UI selection
+    LaunchedEffect(state.rescanningSlotId) {
+        val target = state.rescanningSlotId
+        if (target != null) {
+            analyzer.beginSingleFaceRescan(target)
+        } else {
+            analyzer.cancelSingleFaceRescan()
+        }
+    }
+
+    // Lock hardware AE & AWB once the first unique face is captured so lighting stays consistent across all 6 faces
     LaunchedEffect(state.capturedCount, boundCamera) {
         val cam = boundCamera ?: return@LaunchedEffect
         if (state.capturedCount >= 1 && !state.aeAwbLocked) {
@@ -224,6 +242,7 @@ fun ScannerScreen(
 
                         imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             try {
+                                if (latestReconstructing) return@setAnalyzer
                                 val tier = latestThermal.tier
                                 val interval = tier.cvIntervalMs.coerceAtLeast(45L)
                                 val maxCandidates = when (tier) {
@@ -238,8 +257,9 @@ fun ScannerScreen(
                                     maxCandidates = maxCandidates
                                 )
                                 if (fb != null) {
+                                    val adj = analyzer.observedAdjacencies()
                                     ContextCompat.getMainExecutor(ctx).execute {
-                                        onFrameFeedback(fb)
+                                        onFrameFeedback(fb, adj)
                                     }
                                 }
                             } finally {
@@ -254,7 +274,6 @@ fun ScannerScreen(
                             preview,
                             imageAnalysis
                         )
-                        // Enforce main 1x optical framing with zero unintended digital zoom
                         try {
                             camera.cameraControl.setZoomRatio(1.0f)
                         } catch (_: Throwable) {
@@ -271,25 +290,28 @@ fun ScannerScreen(
         )
 
         val feedback = state.liveFeedback
-        val scanState = feedback?.scannerState ?: ScannerState.SEARCHING_FOR_CUBE
+        val scanState = if (state.isReconstructing) {
+            ScannerState.ALL_CAPTURED
+        } else {
+            feedback?.scannerState ?: ScannerState.SEARCHING_FOR_CUBE
+        }
         val accentColor = when (scanState) {
-            ScannerState.CAPTURED, ScannerState.READY_TO_CAPTURE -> CubeGuideColors.SuccessGreen
+            ScannerState.CAPTURED, ScannerState.READY_TO_CAPTURE, ScannerState.ALL_CAPTURED ->
+                CubeGuideColors.SuccessGreen
             ScannerState.CUBE_DETECTED, ScannerState.ANALYZING_COLORS, ScannerState.WAITING_FOR_NEXT_FACE ->
                 CubeGuideColors.AccentCyan
+            ScannerState.ALREADY_SCANNED -> CubeGuideColors.TextSecondary
             ScannerState.ALIGNING, ScannerState.LOW_CONFIDENCE -> CubeGuideColors.WarningAmber
             ScannerState.SEARCHING_FOR_CUBE -> CubeGuideColors.BorderInteractive
         }
 
-        // Full-Screen Dynamic Cube-Following Polygon & Perspective 3x3 Grid Overlay
-        // (Zero fixed reticle box: adapts directly to the detected physical cube anywhere in view!)
-        DynamicCubeTrackingOverlay(
-            trackedQuadNorm = if (feedback?.quadDetected == true) feedback.trackedQuadPreviewNorm else null,
-            accentColor = accentColor,
-            holdProgress = feedback?.holdProgress ?: 0f,
+        // Full-Screen Dynamic Multi-Face Overlay (supports 1, 2, or 3 visible faces simultaneously)
+        DynamicMultiFaceOverlay(
+            trackedFaces = feedback?.trackedFaces ?: emptyList(),
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top Translucent Scrim Bar + Floating Status Pill (leaves entire camera center unobstructed)
+        // Top Translucent Scrim Bar + Floating Contextual Status Pill
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -318,17 +340,21 @@ fun ScannerScreen(
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        val headerText = if (state.rescanningSlotId != null) {
+                            val rec = state.registeredFaces[state.rescanningSlotId]
+                            val colorName = rec?.displayColor?.displayName ?: "Selected"
+                            "Rescanning $colorName Face"
+                        } else {
+                            "${state.capturedCount} / 6 FACES SCANNED"
+                        }
                         Text(
-                            text = if (state.singleRescanFace != null) {
-                                "Rescan ${state.activeFace.displayName} Face"
-                            } else {
-                                "${state.capturedCount} of 6 Faces"
-                            },
+                            text = headerText,
                             style = MaterialTheme.typography.labelLarge,
                             color = CubeGuideColors.TextPrimary
                         )
                         Text(
-                            text = scannerStateLabel(scanState) + if (state.aeAwbLocked) " • Exposure Locked" else "",
+                            text = scannerStateLabel(scanState, state.isReconstructing) +
+                                if (state.aeAwbLocked) " • Exposure Locked" else "",
                             style = MaterialTheme.typography.labelMedium,
                             color = accentColor
                         )
@@ -346,19 +372,26 @@ fun ScannerScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // Dynamic Plain-Language Status Pill
-            val bannerText = state.manualCaptureError
-                ?: feedback?.hintMessage
-                ?: CubeScanPipeline.MSG_SEARCHING
+            val bannerText = when {
+                state.isReconstructing -> "Checking complete cube state..."
+                state.manualCaptureError != null -> state.manualCaptureError
+                state.rescanningSlotId != null -> {
+                    val rec = state.registeredFaces[state.rescanningSlotId]
+                    val name = rec?.displayColor?.displayName ?: "selected"
+                    feedback?.hintMessage?.takeIf { scanState != ScannerState.SEARCHING_FOR_CUBE }
+                        ?: "Show the $name face to replace it."
+                }
+                else -> feedback?.hintMessage ?: CubeScanPipeline.MSG_SEARCHING_SHORT
+            }
             val pillColor = when {
-                state.manualCaptureError != null -> CubeGuideColors.WarningAmber
-                scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE ->
+                state.isReconstructing || scanState == ScannerState.ALL_CAPTURED ||
+                    scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE ->
                     CubeGuideColors.SuccessGreen
-                scanState == ScannerState.ALIGNING || scanState == ScannerState.LOW_CONFIDENCE ->
+                state.manualCaptureError != null || scanState == ScannerState.ALIGNING ||
+                    scanState == ScannerState.LOW_CONFIDENCE ->
                     CubeGuideColors.WarningAmber
-                scanState == ScannerState.CUBE_DETECTED ||
-                    scanState == ScannerState.ANALYZING_COLORS ||
-                    scanState == ScannerState.WAITING_FOR_NEXT_FACE ->
+                scanState == ScannerState.ALREADY_SCANNED -> CubeGuideColors.TextSecondary
+                scanState == ScannerState.CUBE_DETECTED || scanState == ScannerState.ANALYZING_COLORS ->
                     CubeGuideColors.AccentCyan
                 else -> CubeGuideColors.TextPrimary
             }
@@ -378,7 +411,7 @@ fun ScannerScreen(
             }
         }
 
-        // Camera Error Banner if hardware unavailable
+        // Camera Error Banner
         if (cameraError != null) {
             Surface(
                 color = CubeGuideColors.Surface1,
@@ -418,7 +451,7 @@ fun ScannerScreen(
             }
         }
 
-        // Bottom Frosted Thumb-Zone Scan Sheet
+        // Bottom Frosted Thumb-Zone Unique-Face Progress Sheet
         Surface(
             color = CubeGuideColors.HudScrim,
             border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
@@ -432,39 +465,76 @@ fun ScannerScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 14.dp)
             ) {
-                // 6-Face Progress Strip (F R B L U D)
+                // 6 Unique-Face Identity Indicators (order-independent; tap any scanned circle to rescan that face!)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Face.SCAN_ORDER.forEach { face ->
-                        val captured = state.capturedFaces.containsKey(face)
-                        val active = face == state.activeFace
-                        val bg = when {
-                            captured -> CubeGuideColors.SuccessGreen
-                            active -> CubeGuideColors.AccentCyan
+                    for (slotId in 0 until 6) {
+                        val rec = state.registeredFaces[slotId]
+                        val isRescanning = state.rescanningSlotId == slotId
+                        val isCurrentlyMatched = feedback?.matchedExistingSlotId == slotId
+                        val fillColor = when {
+                            rec != null -> Color(rec.displayColor?.argbHex ?: rec.displayArgb)
                             else -> CubeGuideColors.Surface2
                         }
-                        val ink = if (captured || active) CubeGuideColors.AccentCyanInk else CubeGuideColors.TextMuted
+                        val borderColor = when {
+                            isRescanning -> CubeGuideColors.WarningAmber
+                            isCurrentlyMatched -> CubeGuideColors.AccentCyan
+                            rec != null -> CubeGuideColors.SuccessGreen
+                            else -> CubeGuideColors.BorderInteractive
+                        }
+                        val borderWidth = if (isRescanning || isCurrentlyMatched) 2.5.dp else 1.5.dp
+                        val inkColor = if (rec?.displayColor?.glyphDarkInk == true ||
+                            (rec != null && rec.normalizedCenterLab.l > 68.0)
+                        ) {
+                            CubeGuideColors.BgBase
+                        } else {
+                            Color.White
+                        }
+
                         Box(
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(40.dp)
                                 .clip(CircleShape)
-                                .background(bg),
+                                .background(fillColor)
+                                .border(borderWidth, borderColor, CircleShape)
+                                .clickable(enabled = rec != null) {
+                                    onSelectSlotToRescan(slotId)
+                                },
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = face.code.toString(),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = ink
-                            )
+                            if (rec != null) {
+                                if (showColorblindGlyphs && rec.displayColor != null) {
+                                    Text(
+                                        text = rec.displayColor.colorblindGlyph,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = inkColor
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (isRescanning) Icons.Outlined.Refresh else Icons.Outlined.Check,
+                                        contentDescription = "Rescan ${rec.displayColor?.displayName ?: "face"}",
+                                        tint = inkColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(CubeGuideColors.TextMuted.copy(alpha = 0.5f))
+                                )
+                            }
                         }
                     }
                 }
 
                 Spacer(Modifier.height(12.dp))
 
-                // Live Rectified 3x3 Preview Swatch + Natural Rotation Cue
+                // Live 3x3 Preview Swatch + Order-Free Guidance Subtitle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -476,21 +546,39 @@ fun ScannerScreen(
                         modifier = Modifier.size(64.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
+                        val title = when {
+                            state.isReconstructing -> "Building 3D Cube"
+                            state.rescanningSlotId != null -> "Rescanning Selected Face"
+                            state.capturedCount == 0 -> "Show Any Side"
+                            state.capturedCount < 6 -> "${6 - state.capturedCount} Side${if (6 - state.capturedCount == 1) "" else "s"} Left"
+                            else -> "All 6 Faces Scanned"
+                        }
+                        val subtitle = when {
+                            state.isReconstructing -> "Reconstructing orientation and validating state"
+                            state.rescanningSlotId != null -> "Show the face to replace, or tap Cancel below"
+                            state.capturedCount == 0 -> "Rotate freely in any order — CubeGuide identifies every side automatically"
+                            else -> "Rotate freely to show unscanned sides, or tap any colored circle to rescan it"
+                        }
                         Text(
-                            text = "${state.activeFace.displayName} Face (${state.activeFace.code})",
+                            text = title,
                             style = MaterialTheme.typography.titleMedium,
                             color = CubeGuideColors.TextPrimary
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = scanTurnInstruction(state.activeFace, state.capturedCount),
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
                             color = CubeGuideColors.TextSecondary
                         )
                         Spacer(Modifier.height(6.dp))
                         LinearProgressIndicator(
-                            progress = { feedback?.holdProgress ?: 0f },
-                            color = if (scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE) {
+                            progress = {
+                                if (state.isReconstructing) 1f else (feedback?.holdProgress ?: 0f)
+                            },
+                            color = if (scanState == ScannerState.CAPTURED ||
+                                scanState == ScannerState.READY_TO_CAPTURE ||
+                                state.isReconstructing
+                            ) {
                                 CubeGuideColors.SuccessGreen
                             } else {
                                 CubeGuideColors.AccentCyan
@@ -506,27 +594,24 @@ fun ScannerScreen(
 
                 Spacer(Modifier.height(12.dp))
 
-                // Action Row: Rescan + Validated Manual Capture Fallback
-                val canCapture = feedback?.canManualCapture == true
+                // Action Row: Undo/Cancel/Reset + Validated Manual Capture Fallback
+                val canCapture = feedback?.canManualCapture == true && !state.isReconstructing
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
-                            if (state.singleRescanFace != null) {
-                                analyzer.removeCapturedFace(state.singleRescanFace)
-                            } else if (state.capturedCount <= 1) {
-                                analyzer.resetHold()
+                            if (state.rescanningSlotId != null) {
+                                analyzer.cancelSingleFaceRescan()
+                                onCancelSlotRescan()
+                            } else if (state.capturedCount > 0) {
+                                analyzer.removeLastRegisteredFace()
+                                onUndoLastFace()
                             } else {
-                                val targetStep = if (state.capturedFaces.containsKey(state.activeFace)) {
-                                    state.stepIndex
-                                } else {
-                                    (state.stepIndex - 1).coerceAtLeast(0)
-                                }
-                                analyzer.removeCapturedFace(Face.SCAN_ORDER[targetStep])
+                                analyzer.resetHold()
+                                onResetAllFaces()
                             }
-                            onRescanFace()
                         },
                         shape = RoundedCornerShape(24.dp),
                         border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
@@ -541,14 +626,25 @@ fun ScannerScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("Rescan", color = CubeGuideColors.TextPrimary)
+                        Text(
+                            text = when {
+                                state.rescanningSlotId != null -> "Cancel"
+                                state.capturedCount > 0 -> "Undo Last"
+                                else -> "Reset"
+                            },
+                            color = CubeGuideColors.TextPrimary
+                        )
                     }
 
                     Button(
                         onClick = {
                             when (val decision = analyzer.validateManualCapture(feedback)) {
-                                is ManualCaptureDecision.Accepted -> onManualCaptureAccepted(decision.observation)
-                                is ManualCaptureDecision.Rejected -> onManualCaptureRejected(decision.reason)
+                                is ManualCaptureDecision.AcceptedRecord ->
+                                    onManualRecordCaptured(decision.record, analyzer.observedAdjacencies())
+                                is ManualCaptureDecision.Accepted ->
+                                    onManualCaptureRejected("Use automatic capture")
+                                is ManualCaptureDecision.Rejected ->
+                                    onManualCaptureRejected(decision.reason)
                             }
                         },
                         shape = RoundedCornerShape(24.dp),
@@ -557,7 +653,7 @@ fun ScannerScreen(
                             contentColor = if (canCapture) CubeGuideColors.AccentCyanInk else CubeGuideColors.TextSecondary
                         ),
                         modifier = Modifier
-                            .weight(1.3f)
+                            .weight(1.25f)
                             .height(48.dp)
                     ) {
                         Icon(
@@ -575,28 +671,26 @@ fun ScannerScreen(
 }
 
 /**
- * Dynamic full-screen tracking overlay that surrounds the physically detected Rubik's Cube face
- * wherever it appears in the camera frame — adapting to position, scale, rotation, and perspective
- * tilt without any fixed center box.
+ * Dynamic full-screen tracking overlay supporting 1, 2, or 3 simultaneously visible cube faces.
+ * Adapts to any position, rotation, scale, and perspective trapezoid without any fixed box.
  */
 @Composable
-private fun DynamicCubeTrackingOverlay(
-    trackedQuadNorm: List<NormPoint>?,
-    accentColor: Color,
-    holdProgress: Float,
+private fun DynamicMultiFaceOverlay(
+    trackedFaces: List<TrackedFaceOverlay>,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
 
-        if (trackedQuadNorm == null || trackedQuadNorm.size != 4) {
-            // Subtle open-viewport ambient corner marks (wide, unobtrusive — NOT a mandatory box)
+        val validFaces = trackedFaces.filter { it.cornersPreviewNorm?.size == 4 }
+        if (validFaces.isEmpty()) {
+            // Subtle open-viewport ambient corner marks while searching
             val padX = w * 0.11f
             val topY = h * 0.20f
             val botY = h * 0.68f
             val tick = 18.dp.toPx()
-            val ambient = Color.White.copy(alpha = 0.22f)
+            val ambient = Color.White.copy(alpha = 0.20f)
             val stroke = 2.dp.toPx()
 
             fun cornerTick(x: Float, y: Float, dx: Float, dy: Float) {
@@ -610,94 +704,105 @@ private fun DynamicCubeTrackingOverlay(
             return@Canvas
         }
 
-        val pts = trackedQuadNorm.map { Offset(it.x * w, it.y * h) }
-        val pt2ds = pts.map { Pt2D(it.x.toDouble(), it.y.toDouble()) }
+        for (face in validFaces) {
+            val norm = face.cornersPreviewNorm ?: continue
+            val pts = norm.map { Offset(it.x * w, it.y * h) }
+            val pt2ds = pts.map { Pt2D(it.x.toDouble(), it.y.toDouble()) }
 
-        // 1. Subtle translucent highlight inside the tracked cube face
-        val quadPath = Path().apply {
-            moveTo(pts[0].x, pts[0].y)
-            lineTo(pts[1].x, pts[1].y)
-            lineTo(pts[2].x, pts[2].y)
-            lineTo(pts[3].x, pts[3].y)
-            close()
-        }
-        drawPath(path = quadPath, color = accentColor.copy(alpha = 0.08f))
-
-        // 2. Perspective-accurate 3x3 internal sticker grid projected through the tracked homography
-        val gridLines = ProjectiveTransform.perspectiveGridLines(pt2ds)
-        val gridColor = Color.White.copy(alpha = 0.42f)
-        val gridStroke = 1.2.dp.toPx()
-        for ((a, b) in gridLines) {
-            drawLine(
-                color = gridColor,
-                start = Offset(a.x.toFloat(), a.y.toFloat()),
-                end = Offset(b.x.toFloat(), b.y.toFloat()),
-                strokeWidth = gridStroke
-            )
-        }
-
-        // 3. Clean outer perimeter outline hugging the physical cube
-        drawPath(
-            path = quadPath,
-            color = accentColor.copy(alpha = 0.85f),
-            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        )
-
-        // 4. Perspective-aligned luminous corner brackets along each detected cube corner
-        val bracketStroke = 4.dp.toPx()
-        for (i in 0 until 4) {
-            val prev = pts[(i + 3) % 4]
-            val curr = pts[i]
-            val next = pts[(i + 1) % 4]
-            val dPrev = Offset(prev.x - curr.x, prev.y - curr.y)
-            val dNext = Offset(next.x - curr.x, next.y - curr.y)
-            val lenPrev = hypot(dPrev.x.toDouble(), dPrev.y.toDouble()).toFloat().coerceAtLeast(1f)
-            val lenNext = hypot(dNext.x.toDouble(), dNext.y.toDouble()).toFloat().coerceAtLeast(1f)
-            val armPrev = (lenPrev * 0.22f).coerceIn(10.dp.toPx(), 28.dp.toPx())
-            val armNext = (lenNext * 0.22f).coerceIn(10.dp.toPx(), 28.dp.toPx())
-
-            drawLine(
-                color = accentColor,
-                start = curr,
-                end = Offset(curr.x + dPrev.x / lenPrev * armPrev, curr.y + dPrev.y / lenPrev * armPrev),
-                strokeWidth = bracketStroke,
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = accentColor,
-                start = curr,
-                end = Offset(curr.x + dNext.x / lenNext * armNext, curr.y + dNext.y / lenNext * armNext),
-                strokeWidth = bracketStroke,
-                cap = StrokeCap.Round
-            )
-        }
-
-        // 5. Perimeter progress trace directly around the detected cube edges while stabilizing
-        val clampedProg = holdProgress.coerceIn(0f, 1f)
-        if (clampedProg > 0.04f) {
-            val edgeLengths = FloatArray(4) { i ->
-                val a = pts[i]; val b = pts[(i + 1) % 4]
-                hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+            val faceColor = when (face.status) {
+                FaceOverlayStatus.CAPTURED, FaceOverlayStatus.READY -> CubeGuideColors.SuccessGreen
+                FaceOverlayStatus.DETECTED, FaceOverlayStatus.ANALYZING -> CubeGuideColors.AccentCyan
+                FaceOverlayStatus.ALREADY_SCANNED -> Color(0xFF94A3B8)
+                FaceOverlayStatus.LOW_CONFIDENCE -> CubeGuideColors.WarningAmber
             }
-            val totalPerimeter = edgeLengths.sum().coerceAtLeast(1f)
-            var remaining = totalPerimeter * clampedProg
-            val progStroke = 4.2.dp.toPx()
+            val fillAlpha = if (face.status == FaceOverlayStatus.ALREADY_SCANNED) 0.05f else 0.09f
 
-            for (i in 0 until 4) {
-                if (remaining <= 0f) break
-                val a = pts[i]
-                val b = pts[(i + 1) % 4]
-                val segLen = edgeLengths[i].coerceAtLeast(1f)
-                val frac = (remaining / segLen).coerceIn(0f, 1f)
-                val endPt = Offset(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
+            val quadPath = Path().apply {
+                moveTo(pts[0].x, pts[0].y)
+                lineTo(pts[1].x, pts[1].y)
+                lineTo(pts[2].x, pts[2].y)
+                lineTo(pts[3].x, pts[3].y)
+                close()
+            }
+            drawPath(path = quadPath, color = faceColor.copy(alpha = fillAlpha))
+
+            // Perspective-accurate 3x3 internal sticker grid
+            val gridLines = ProjectiveTransform.perspectiveGridLines(pt2ds)
+            val gridAlpha = if (face.status == FaceOverlayStatus.ALREADY_SCANNED) 0.22f else 0.42f
+            val gridStroke = 1.2.dp.toPx()
+            for ((a, b) in gridLines) {
                 drawLine(
-                    color = CubeGuideColors.SuccessGreen,
-                    start = a,
-                    end = endPt,
-                    strokeWidth = progStroke,
+                    color = Color.White.copy(alpha = gridAlpha),
+                    start = Offset(a.x.toFloat(), a.y.toFloat()),
+                    end = Offset(b.x.toFloat(), b.y.toFloat()),
+                    strokeWidth = gridStroke
+                )
+            }
+
+            // Outer perimeter
+            val edgeAlpha = if (face.status == FaceOverlayStatus.ALREADY_SCANNED) 0.55f else 0.88f
+            drawPath(
+                path = quadPath,
+                color = faceColor.copy(alpha = edgeAlpha),
+                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+
+            // Corner brackets
+            val bracketStroke = if (face.status == FaceOverlayStatus.ALREADY_SCANNED) 2.8.dp.toPx() else 4.dp.toPx()
+            for (i in 0 until 4) {
+                val prev = pts[(i + 3) % 4]
+                val curr = pts[i]
+                val next = pts[(i + 1) % 4]
+                val dPrev = Offset(prev.x - curr.x, prev.y - curr.y)
+                val dNext = Offset(next.x - curr.x, next.y - curr.y)
+                val lenPrev = hypot(dPrev.x.toDouble(), dPrev.y.toDouble()).toFloat().coerceAtLeast(1f)
+                val lenNext = hypot(dNext.x.toDouble(), dNext.y.toDouble()).toFloat().coerceAtLeast(1f)
+                val armPrev = (lenPrev * 0.22f).coerceIn(10.dp.toPx(), 26.dp.toPx())
+                val armNext = (lenNext * 0.22f).coerceIn(10.dp.toPx(), 26.dp.toPx())
+
+                drawLine(
+                    color = faceColor,
+                    start = curr,
+                    end = Offset(curr.x + dPrev.x / lenPrev * armPrev, curr.y + dPrev.y / lenPrev * armPrev),
+                    strokeWidth = bracketStroke,
                     cap = StrokeCap.Round
                 )
-                remaining -= segLen
+                drawLine(
+                    color = faceColor,
+                    start = curr,
+                    end = Offset(curr.x + dNext.x / lenNext * armNext, curr.y + dNext.y / lenNext * armNext),
+                    strokeWidth = bracketStroke,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Perimeter hold-progress trace for actively capturing new faces
+            val prog = face.holdProgress.coerceIn(0f, 1f)
+            if (face.status != FaceOverlayStatus.ALREADY_SCANNED && prog > 0.04f) {
+                val edgeLengths = FloatArray(4) { i ->
+                    val a = pts[i]; val b = pts[(i + 1) % 4]
+                    hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+                }
+                val totalPerimeter = edgeLengths.sum().coerceAtLeast(1f)
+                var remaining = totalPerimeter * prog
+                val progStroke = 4.2.dp.toPx()
+
+                for (i in 0 until 4) {
+                    if (remaining <= 0f) break
+                    val a = pts[i]
+                    val b = pts[(i + 1) % 4]
+                    val segLen = edgeLengths[i].coerceAtLeast(1f)
+                    val frac = (remaining / segLen).coerceIn(0f, 1f)
+                    val endPt = Offset(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
+                    drawLine(
+                        color = CubeGuideColors.SuccessGreen,
+                        start = a,
+                        end = endPt,
+                        strokeWidth = progStroke,
+                        cap = StrokeCap.Round
+                    )
+                    remaining -= segLen
+                }
             }
         }
     }
@@ -820,22 +925,18 @@ private fun CameraPermissionGate(
     }
 }
 
-private fun scannerStateLabel(state: ScannerState): String = when (state) {
-    ScannerState.SEARCHING_FOR_CUBE -> "Searching"
-    ScannerState.CUBE_DETECTED -> "Cube Detected"
-    ScannerState.ALIGNING -> "Adjust Angle"
-    ScannerState.ANALYZING_COLORS -> "Recognizing"
-    ScannerState.LOW_CONFIDENCE -> "Low Confidence"
-    ScannerState.READY_TO_CAPTURE -> "Recognized"
-    ScannerState.CAPTURED -> "Captured"
-    ScannerState.WAITING_FOR_NEXT_FACE -> "Next Face"
-}
-
-private fun scanTurnInstruction(face: Face, capturedCount: Int): String = when (face) {
-    Face.F -> if (capturedCount == 0) "Hold your cube anywhere in view — detection is automatic" else "Show the Front face anywhere in view"
-    Face.R -> "Rotate cube left 90° to show the Right face"
-    Face.B -> "Rotate cube left 90° again to show the Back face"
-    Face.L -> "Rotate cube left 90° again to show the Left face"
-    Face.U -> "Return to Front, then tilt top toward camera (Up face)"
-    Face.D -> "Return to Front, then tilt bottom toward camera (Down face)"
+private fun scannerStateLabel(state: ScannerState, isReconstructing: Boolean): String {
+    if (isReconstructing) return "Checking Cube"
+    return when (state) {
+        ScannerState.SEARCHING_FOR_CUBE -> "Searching"
+        ScannerState.CUBE_DETECTED -> "Cube Detected"
+        ScannerState.ALIGNING -> "Adjust Angle"
+        ScannerState.ANALYZING_COLORS -> "Recognizing"
+        ScannerState.LOW_CONFIDENCE -> "Low Confidence"
+        ScannerState.READY_TO_CAPTURE -> "Capturing"
+        ScannerState.CAPTURED -> "Captured"
+        ScannerState.WAITING_FOR_NEXT_FACE -> "Next Face"
+        ScannerState.ALREADY_SCANNED -> "Already Scanned"
+        ScannerState.ALL_CAPTURED -> "All 6 Captured"
+    }
 }

@@ -30,8 +30,33 @@ enum class ScannerState {
     LOW_CONFIDENCE,
     READY_TO_CAPTURE,
     CAPTURED,
-    WAITING_FOR_NEXT_FACE
+    WAITING_FOR_NEXT_FACE,
+    ALREADY_SCANNED,
+    ALL_CAPTURED
 }
+
+enum class FaceOverlayStatus {
+    DETECTED,
+    ANALYZING,
+    READY,
+    CAPTURED,
+    ALREADY_SCANNED,
+    LOW_CONFIDENCE
+}
+
+/**
+ * Per-face visual overlay telemetry supporting 1, 2, or 3 simultaneously visible cube faces.
+ */
+data class TrackedFaceOverlay(
+    val cornersAnalysisPx: List<Pt2D>,
+    val cornersPreviewNorm: List<NormPoint>? = null,
+    val status: FaceOverlayStatus,
+    val centerColor: CubeColor?,
+    val centerDisplayArgb: Long,
+    val matchedSlotId: Int? = null,
+    val holdProgress: Float = 0f,
+    val label: String = ""
+)
 
 data class Pt2D(val x: Double, val y: Double)
 
@@ -125,11 +150,18 @@ data class ScanFrameFeedback(
     val trackedQuadPreviewNorm: List<NormPoint>? = null,
     val trackingConfidence: Float = 0f,
     val isUsingRoiTracking: Boolean = false,
-    val processingTimeMs: Double = 0.0
+    val processingTimeMs: Double = 0.0,
+    // Order-independent & multi-face scanning fields
+    val trackedFaces: List<TrackedFaceOverlay> = emptyList(),
+    val newlyCapturedFaces: List<RegisteredFaceRecord> = emptyList(),
+    val registeredFacesSnapshot: List<RegisteredFaceRecord> = emptyList(),
+    val matchedExistingSlotId: Int? = null,
+    val rescanningSlotId: Int? = null
 )
 
 sealed interface ManualCaptureDecision {
     data class Accepted(val observation: FaceLabObservation) : ManualCaptureDecision
+    data class AcceptedRecord(val record: RegisteredFaceRecord) : ManualCaptureDecision
     data class Rejected(val reason: String) : ManualCaptureDecision
 }
 
@@ -184,6 +216,22 @@ class CubeScanPipeline(
     private var justUnlockedNewFace: Boolean = false
     private var consecutiveMissingQuadFrames: Int = 0
     private var lastTrackedQuadAngleRad: Double? = null
+
+    // Order-independent persistent 6-face identity registry & per-face temporal hold trackers
+    val registry: FaceIdentityRegistry = FaceIdentityRegistry()
+
+    private data class PendingFaceHold(
+        var anchorCenterLab: CieLab,
+        var prevLabTiles: List<CieLab>,
+        var stableSinceMs: Long,
+        var lastSeenMs: Long
+    )
+
+    private val pendingHolds = mutableListOf<PendingFaceHold>()
+    private var lastOrderFreeCapturedAtMs: Long = 0L
+    private var lastOrderFreeCapturedColors: List<CubeColor?> = List(9) { null }
+    private var lastOrderFreeCapturedLabs: List<CieLab> = List(9) { CieLab(0.0, 0.0, 0.0) }
+    private var lastPrimaryEvalForManual: Pair<QuadGeometry, CandidateEval>? = null
 
     fun setTargetFace(
         face: Face,
@@ -244,6 +292,683 @@ class CubeScanPipeline(
         justUnlockedNewFace = false
         consecutiveMissingQuadFrames = 0
         lastTrackedQuadAngleRad = null
+        registry.clear()
+        pendingHolds.clear()
+        lastOrderFreeCapturedAtMs = 0L
+        lastPrimaryEvalForManual = null
+    }
+
+    fun beginSingleFaceRescan(slotId: Int) {
+        registry.beginSingleFaceRescan(slotId)
+        pendingHolds.clear()
+        lastOrderFreeCapturedAtMs = 0L
+    }
+
+    fun cancelSingleFaceRescan() {
+        registry.cancelSingleFaceRescan()
+        pendingHolds.clear()
+    }
+
+    fun removeRegisteredFace(slotId: Int) {
+        registry.removeFace(slotId)
+        pendingHolds.clear()
+        lastOrderFreeCapturedAtMs = 0L
+    }
+
+    fun removeLastRegisteredFace(): Int? {
+        pendingHolds.clear()
+        lastOrderFreeCapturedAtMs = 0L
+        return registry.removeLastCaptured()
+    }
+
+    fun reconstructRegisteredCube(): CubeReconstructionResult? {
+        val recs = registry.allRecords()
+        if (recs.size != 6) return null
+        return CubeStateReconstructor.reconstructFromRecords(recs, registry.allAdjacencies())
+    }
+
+    /**
+     * Intelligent, Order-Independent, Multi-Face Scanning Pipeline.
+     *
+     * - Automatically discovers 1, 2, or 3 physically coherent cube faces in the frame.
+     * - Identifies each face by its true center-sticker CIELAB identity (not scan order or position).
+     * - Skips already-scanned faces (even rotated 90°/180°/270°) with subtle "Already scanned" feedback.
+     * - Independently stabilizes and auto-captures each new unscanned face into `registry`.
+     * - Records observed spatial adjacencies between simultaneously visible faces to strengthen
+     *   3D cube orientation reconstruction.
+     * - Stops automatic capture immediately once all 6 unique faces are registered.
+     */
+    fun processOrderIndependentCandidates(
+        candidates: List<FaceCandidate>,
+        nowMs: Long,
+        tracker: FullFrameQuadTracker? = null,
+        isUsingRoiTracking: Boolean = false
+    ): ScanFrameFeedback {
+        // Expire stale pending hold timers
+        pendingHolds.removeAll { (nowMs - it.lastSeenMs) > 420L }
+
+        if (registry.isComplete) {
+            return ScanFrameFeedback(
+                scannerState = ScannerState.ALL_CAPTURED,
+                provisionalColors = lastOrderFreeCapturedColors,
+                colorClassifications = List(9) { StickerColorClassification(null, 99.0, 0.0, false) },
+                labTiles = lastOrderFreeCapturedLabs,
+                glareRatios = FloatArray(9),
+                sharpnessScore = 0.0,
+                quadDetected = false,
+                gridMetrics = null,
+                gateReport = ScanGateReport(true, true, true, true, true, true, true, "All six faces captured"),
+                holdProgress = 1f,
+                hintMessage = MSG_ALL_CAPTURED,
+                canManualCapture = false,
+                readyObservation = null,
+                registeredFacesSnapshot = registry.allRecords(),
+                rescanningSlotId = registry.rescanTargetId
+            )
+        }
+
+        if (candidates.isEmpty()) {
+            tracker?.updateMissedFrame(nowMs)
+            lastPrimaryEvalForManual = null
+            return buildOrderFreeEmptyFeedback(nowMs, isUsingRoiTracking)
+        }
+
+        // 1. Evaluate all candidates (reusing cachedEval) and rank Grid-verified faces
+        val validScored = ArrayList<Triple<FaceCandidate, CandidateEval, Double>>()
+        var bestTiltedFallback: Pair<FaceCandidate, CandidateEval>? = null
+
+        for (cand in candidates) {
+            val eval = cand.cachedEval ?: evaluateCandidateStatic(cand.quad, cand.warpedPatch).also {
+                cand.cachedEval = it
+            }
+            val continuity = tracker?.spatialContinuityScore(cand.quad.corners, nowMs) ?: 0.0
+            if (eval.presenceOk && eval.perspectiveUsable && eval.grid.passed) {
+                val score = (if (eval.gate3Ok) 45.0 else (9 - eval.unknownCount) * 3.5) +
+                    (if (eval.gate4Ok) 24.0 else 0.0) +
+                    eval.grid.validBoundaries * 3.0 +
+                    (12.0 - eval.grid.meanCoreLabStd).coerceAtLeast(0.0) * 1.5 +
+                    min(eval.sharpness, 220.0) * 0.05 +
+                    cand.detectorPriorScore * 12.0 +
+                    continuity * 18.0
+                validScored.add(Triple(cand, eval, score))
+            } else if (bestTiltedFallback == null && eval.presenceOk && !eval.perspectiveUsable &&
+                eval.grid.passed && eval.unknownCount <= 3
+            ) {
+                bestTiltedFallback = cand to eval
+            }
+        }
+
+        if (validScored.isEmpty()) {
+            tracker?.updateMissedFrame(nowMs)
+            lastPrimaryEvalForManual = null
+            if (bestTiltedFallback != null) {
+                val (cand, eval) = bestTiltedFallback
+                val centerArgb = FaceIdentityRegistry.labToDisplayArgb(registry.normalizeLab(eval.labTiles[4]))
+                val overlay = TrackedFaceOverlay(
+                    cornersAnalysisPx = cand.quad.corners,
+                    status = FaceOverlayStatus.LOW_CONFIDENCE,
+                    centerColor = eval.provisionalColors[4],
+                    centerDisplayArgb = centerArgb,
+                    label = "Adjust angle"
+                )
+                return ScanFrameFeedback(
+                    scannerState = ScannerState.ALIGNING,
+                    provisionalColors = eval.provisionalColors,
+                    colorClassifications = eval.classifications,
+                    labTiles = eval.labTiles,
+                    glareRatios = eval.glareRatios,
+                    sharpnessScore = eval.sharpness,
+                    quadDetected = true,
+                    gridMetrics = eval.grid,
+                    gateReport = ScanGateReport(true, false, true, eval.gate3Ok, eval.gate4Ok, false, true, eval.gate1Reason),
+                    holdProgress = 0f,
+                    hintMessage = eval.gate1Reason,
+                    canManualCapture = false,
+                    readyObservation = null,
+                    trackedQuadAnalysisPx = cand.quad.corners,
+                    trackingConfidence = 0.35f,
+                    isUsingRoiTracking = isUsingRoiTracking,
+                    trackedFaces = listOf(overlay),
+                    registeredFacesSnapshot = registry.allRecords(),
+                    rescanningSlotId = registry.rescanTargetId
+                )
+            }
+            return buildOrderFreeEmptyFeedback(nowMs, isUsingRoiTracking)
+        }
+
+        validScored.sortByDescending { it.third }
+
+        // 2. Select primary face + up to 2 geometrically coherent adjacent faces (multi-face support!)
+        val visibleFaces = ArrayList<Pair<FaceCandidate, CandidateEval>>(3)
+        val primary = validScored[0]
+        visibleFaces.add(primary.first to primary.second)
+
+        for (i in 1 until validScored.size) {
+            if (visibleFaces.size >= 3) break
+            val (cand, eval, _) = validScored[i]
+            // Secondary multi-face candidates MUST independently pass quality & color gates to prevent error
+            if (!eval.gate4Ok || eval.unknownCount > 0) continue
+            val overlapsExisting = visibleFaces.any { (ex, _) ->
+                ProjectiveTransform.quadBoundsOverlapRatio(ex.quad.corners, cand.quad.corners) > 0.20
+            }
+            if (overlapsExisting) continue
+
+            val coherentWithCube = visibleFaces.any { (ex, exEval) ->
+                areGeometricallyCoherentCubeFaces(
+                    cornersA = ex.quad.corners,
+                    centerLabA = registry.normalizeLab(exEval.labTiles[4]),
+                    cornersB = cand.quad.corners,
+                    centerLabB = registry.normalizeLab(eval.labTiles[4])
+                )
+            }
+            if (coherentWithCube) {
+                visibleFaces.add(cand to eval)
+            }
+        }
+
+        // Update temporal tracker on primary face
+        val pEval = primary.second
+        val pQuality = ((pEval.grid.validBoundaries / 12.0f) * 0.5f +
+            (if (pEval.gate3Ok) 0.35f else 0.1f) +
+            (if (pEval.gate4Ok) 0.15f else 0.05f)).coerceIn(0.3f, 1.0f)
+        val lock = tracker?.updateWithVerifiedQuad(primary.first.quad.corners, pQuality, nowMs)
+        val isMovingFast = lock?.isMovingFast ?: false
+        val primaryCorners = lock?.smoothedCorners ?: primary.first.quad.corners
+        val trackConf = lock?.confidence ?: pQuality
+
+        // 3. Process each visible face through FaceIdentityRegistry independently
+        val overlays = ArrayList<TrackedFaceOverlay>(visibleFaces.size)
+        val newlyCaptured = ArrayList<RegisteredFaceRecord>(3)
+        val visibleRegisteredIds = ArrayList<Pair<Int, List<Pt2D>>>(3)
+
+        var activeNewFaceEval: CandidateEval? = null
+        var activeNewFaceCorners: List<Pt2D>? = null
+        var activeNewFaceHold = 0f
+        var activeNewFaceSteady = false
+        var activeNewFaceQuad: QuadGeometry? = null
+
+        var matchedAlreadyScannedSlot: Int? = null
+        var lowConfMessage: String? = null
+        var lowConfEval: CandidateEval? = null
+
+        for ((idx, pair) in visibleFaces.withIndex()) {
+            val (cand, eval) = pair
+            val drawCorners = if (idx == 0) primaryCorners else cand.quad.corners
+            val normCenter = registry.normalizeLab(eval.labTiles[4])
+            val centerArgb = FaceIdentityRegistry.labToDisplayArgb(normCenter)
+
+            // Check Gates 4 & 3 before consulting registry
+            if (!eval.gate4Ok) {
+                overlays.add(
+                    TrackedFaceOverlay(
+                        cornersAnalysisPx = drawCorners,
+                        status = FaceOverlayStatus.LOW_CONFIDENCE,
+                        centerColor = eval.provisionalColors[4],
+                        centerDisplayArgb = centerArgb,
+                        label = "Adjust lighting"
+                    )
+                )
+                if (lowConfMessage == null) {
+                    lowConfMessage = eval.qualityFailureReason
+                    lowConfEval = eval
+                }
+                continue
+            }
+
+            // Allow nonstandard vivid colors while still rejecting dark/neutral backgrounds
+            val standardOrVividOk = eval.gate3Ok || (eval.unknownCount <= 1 && eval.labTiles.count { t ->
+                val nt = registry.normalizeLab(t)
+                nt.chroma >= 24.0 || (nt.l >= 60.0 && nt.chroma <= 24.0)
+            } == 9)
+            if (!standardOrVividOk) {
+                overlays.add(
+                    TrackedFaceOverlay(
+                        cornersAnalysisPx = drawCorners,
+                        status = FaceOverlayStatus.LOW_CONFIDENCE,
+                        centerColor = eval.provisionalColors[4],
+                        centerDisplayArgb = centerArgb,
+                        label = "Unclear colors"
+                    )
+                )
+                if (lowConfMessage == null) {
+                    lowConfMessage = MSG_LOW_CONFIDENCE
+                    lowConfEval = eval
+                }
+                continue
+            }
+
+            val idMatch = registry.identifyCandidate(
+                labTiles = eval.labTiles,
+                provisionalColors = eval.provisionalColors,
+                classifications = eval.classifications,
+                glareRatios = eval.glareRatios
+            )
+
+            when (idMatch) {
+                is FaceIdentityMatch.AlreadyScanned -> {
+                    visibleRegisteredIds.add(idMatch.existing.id to drawCorners)
+                    if (matchedAlreadyScannedSlot == null) matchedAlreadyScannedSlot = idMatch.existing.id
+                    overlays.add(
+                        TrackedFaceOverlay(
+                            cornersAnalysisPx = drawCorners,
+                            status = FaceOverlayStatus.ALREADY_SCANNED,
+                            centerColor = idMatch.existing.displayColor ?: eval.provisionalColors[4],
+                            centerDisplayArgb = idMatch.existing.displayArgb,
+                            matchedSlotId = idMatch.existing.id,
+                            holdProgress = 1f,
+                            label = "Already scanned"
+                        )
+                    )
+                }
+
+                is FaceIdentityMatch.RegistryComplete -> {
+                    overlays.add(
+                        TrackedFaceOverlay(
+                            cornersAnalysisPx = drawCorners,
+                            status = FaceOverlayStatus.ALREADY_SCANNED,
+                            centerColor = eval.provisionalColors[4],
+                            centerDisplayArgb = centerArgb,
+                            holdProgress = 1f,
+                            label = "Complete"
+                        )
+                    )
+                }
+
+                is FaceIdentityMatch.AmbiguousCenter -> {
+                    overlays.add(
+                        TrackedFaceOverlay(
+                            cornersAnalysisPx = drawCorners,
+                            status = FaceOverlayStatus.LOW_CONFIDENCE,
+                            centerColor = eval.provisionalColors[4],
+                            centerDisplayArgb = centerArgb,
+                            label = "Unclear center"
+                        )
+                    )
+                    if (lowConfMessage == null) {
+                        lowConfMessage = idMatch.reason
+                        lowConfEval = eval
+                    }
+                }
+
+                is FaceIdentityMatch.NewUniqueFace -> {
+                    val (holdProg, isSteady) = updatePendingHold(normCenter, eval.labTiles, isMovingFast, nowMs)
+                    if (holdProg >= 1f) {
+                        val rec = registry.registerFace(
+                            slotId = idMatch.targetSlotId,
+                            labTiles = eval.labTiles,
+                            provisionalColors = eval.provisionalColors,
+                            glareRatios = eval.glareRatios,
+                            sharpnessScore = eval.sharpness,
+                            nowMs = nowMs,
+                            topEdgeAngleRad = topEdgeAngleRad(drawCorners)
+                        )
+                        newlyCaptured.add(rec)
+                        visibleRegisteredIds.add(rec.id to drawCorners)
+                        lastOrderFreeCapturedAtMs = nowMs
+                        lastOrderFreeCapturedColors = eval.provisionalColors
+                        lastOrderFreeCapturedLabs = eval.labTiles
+                        pendingHolds.removeAll { CieLab.deltaE2000(it.anchorCenterLab, normCenter) < 12.0 }
+                        overlays.add(
+                            TrackedFaceOverlay(
+                                cornersAnalysisPx = drawCorners,
+                                status = FaceOverlayStatus.CAPTURED,
+                                centerColor = rec.displayColor,
+                                centerDisplayArgb = rec.displayArgb,
+                                matchedSlotId = rec.id,
+                                holdProgress = 1f,
+                                label = "Captured"
+                            )
+                        )
+                    } else {
+                        if (activeNewFaceEval == null || holdProg > activeNewFaceHold) {
+                            activeNewFaceEval = eval
+                            activeNewFaceCorners = drawCorners
+                            activeNewFaceHold = holdProg
+                            activeNewFaceSteady = isSteady
+                            activeNewFaceQuad = cand.quad
+                        }
+                        val st = when {
+                            holdProg >= 0.45f -> FaceOverlayStatus.READY
+                            isSteady -> FaceOverlayStatus.ANALYZING
+                            else -> FaceOverlayStatus.DETECTED
+                        }
+                        overlays.add(
+                            TrackedFaceOverlay(
+                                cornersAnalysisPx = drawCorners,
+                                status = st,
+                                centerColor = eval.provisionalColors[4],
+                                centerDisplayArgb = centerArgb,
+                                holdProgress = holdProg,
+                                label = if (st == FaceOverlayStatus.READY) "Capturing" else "New face"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Record observed spatial adjacency whenever >= 2 registered faces are visible simultaneously
+        if (visibleRegisteredIds.size >= 2) {
+            for (i in 0 until visibleRegisteredIds.size) {
+                for (j in i + 1 until visibleRegisteredIds.size) {
+                    val (idA, ptsA) = visibleRegisteredIds[i]
+                    val (idB, ptsB) = visibleRegisteredIds[j]
+                    val dir = computeRelativeDirection(ptsA, ptsB)
+                    registry.recordAdjacency(idA, idB, dir, confidence = 1.0f)
+                }
+            }
+        }
+
+        // Save primary valid unscanned candidate for manual Capture Now fallback
+        lastPrimaryEvalForManual = if (activeNewFaceQuad != null && activeNewFaceEval != null) {
+            activeNewFaceQuad to activeNewFaceEval
+        } else {
+            null
+        }
+
+        val allRecords = registry.allRecords()
+
+        // 5. Determine overall scanner UX state & contextual message
+        if (registry.isComplete) {
+            return ScanFrameFeedback(
+                scannerState = ScannerState.ALL_CAPTURED,
+                provisionalColors = lastOrderFreeCapturedColors,
+                colorClassifications = primary.second.classifications,
+                labTiles = lastOrderFreeCapturedLabs,
+                glareRatios = primary.second.glareRatios,
+                sharpnessScore = primary.second.sharpness,
+                quadDetected = true,
+                gridMetrics = primary.second.grid,
+                gateReport = ScanGateReport(true, true, true, true, true, true, true, "All six faces captured"),
+                holdProgress = 1f,
+                hintMessage = MSG_ALL_CAPTURED,
+                canManualCapture = false,
+                readyObservation = null,
+                trackedQuadAnalysisPx = primaryCorners,
+                trackingConfidence = trackConf,
+                isUsingRoiTracking = isUsingRoiTracking,
+                trackedFaces = overlays,
+                newlyCapturedFaces = newlyCaptured,
+                registeredFacesSnapshot = allRecords,
+                rescanningSlotId = registry.rescanTargetId
+            )
+        }
+
+        if (newlyCaptured.isNotEmpty()) {
+            val latest = newlyCaptured.last()
+            return ScanFrameFeedback(
+                scannerState = ScannerState.CAPTURED,
+                provisionalColors = latest.provisionalColors,
+                colorClassifications = primary.second.classifications,
+                labTiles = latest.labTiles,
+                glareRatios = latest.glareRatios,
+                sharpnessScore = latest.sharpnessScore,
+                quadDetected = true,
+                gridMetrics = primary.second.grid,
+                gateReport = ScanGateReport(true, true, true, true, true, true, true, "New face captured"),
+                holdProgress = 1f,
+                hintMessage = MSG_NEW_FACE_CAPTURED,
+                canManualCapture = false,
+                readyObservation = null,
+                trackedQuadAnalysisPx = primaryCorners,
+                trackingConfidence = trackConf,
+                isUsingRoiTracking = isUsingRoiTracking,
+                trackedFaces = overlays,
+                newlyCapturedFaces = newlyCaptured,
+                registeredFacesSnapshot = allRecords,
+                matchedExistingSlotId = latest.id,
+                rescanningSlotId = registry.rescanTargetId
+            )
+        }
+
+        if (activeNewFaceEval != null && activeNewFaceCorners != null) {
+            val st = when {
+                activeNewFaceHold >= 0.45f -> ScannerState.READY_TO_CAPTURE
+                activeNewFaceSteady -> ScannerState.ANALYZING_COLORS
+                else -> ScannerState.CUBE_DETECTED
+            }
+            val msg = when (st) {
+                ScannerState.READY_TO_CAPTURE, ScannerState.ANALYZING_COLORS -> MSG_RECOGNIZING_FACE
+                else -> MSG_DETECTED
+            }
+            return ScanFrameFeedback(
+                scannerState = st,
+                provisionalColors = activeNewFaceEval.provisionalColors,
+                colorClassifications = activeNewFaceEval.classifications,
+                labTiles = activeNewFaceEval.labTiles,
+                glareRatios = activeNewFaceEval.glareRatios,
+                sharpnessScore = activeNewFaceEval.sharpness,
+                quadDetected = true,
+                gridMetrics = activeNewFaceEval.grid,
+                gateReport = ScanGateReport(true, true, true, true, true, false, true, "All gates passed"),
+                holdProgress = activeNewFaceHold,
+                hintMessage = msg,
+                canManualCapture = true,
+                readyObservation = null,
+                trackedQuadAnalysisPx = activeNewFaceCorners,
+                trackingConfidence = trackConf,
+                isUsingRoiTracking = isUsingRoiTracking,
+                trackedFaces = overlays,
+                registeredFacesSnapshot = allRecords,
+                rescanningSlotId = registry.rescanTargetId
+            )
+        }
+
+        if (matchedAlreadyScannedSlot != null) {
+            val withinBanner = lastOrderFreeCapturedAtMs > 0L && (nowMs - lastOrderFreeCapturedAtMs) < capturedBannerMs
+            val st = if (withinBanner) ScannerState.CAPTURED else ScannerState.ALREADY_SCANNED
+            val msg = if (withinBanner) MSG_ROTATE_FOR_ANOTHER else MSG_ALREADY_SCANNED
+            return ScanFrameFeedback(
+                scannerState = st,
+                provisionalColors = primary.second.provisionalColors,
+                colorClassifications = primary.second.classifications,
+                labTiles = primary.second.labTiles,
+                glareRatios = primary.second.glareRatios,
+                sharpnessScore = primary.second.sharpness,
+                quadDetected = true,
+                gridMetrics = primary.second.grid,
+                gateReport = ScanGateReport(true, true, true, true, true, false, false, "Face already scanned"),
+                holdProgress = if (withinBanner) 1f else 0f,
+                hintMessage = msg,
+                canManualCapture = false,
+                readyObservation = null,
+                trackedQuadAnalysisPx = primaryCorners,
+                trackingConfidence = trackConf,
+                isUsingRoiTracking = isUsingRoiTracking,
+                trackedFaces = overlays,
+                registeredFacesSnapshot = allRecords,
+                matchedExistingSlotId = matchedAlreadyScannedSlot,
+                rescanningSlotId = registry.rescanTargetId
+            )
+        }
+
+        // Otherwise only low-confidence / ambiguous center faces were visible
+        val lcEval = lowConfEval ?: primary.second
+        val lcReason = lowConfMessage ?: MSG_LOW_CONFIDENCE
+        return ScanFrameFeedback(
+            scannerState = ScannerState.LOW_CONFIDENCE,
+            provisionalColors = lcEval.provisionalColors,
+            colorClassifications = lcEval.classifications,
+            labTiles = lcEval.labTiles,
+            glareRatios = lcEval.glareRatios,
+            sharpnessScore = lcEval.sharpness,
+            quadDetected = true,
+            gridMetrics = lcEval.grid,
+            gateReport = ScanGateReport(true, true, true, lcEval.gate3Ok, lcEval.gate4Ok, false, true, lcReason),
+            holdProgress = 0f,
+            hintMessage = lcReason,
+            canManualCapture = false,
+            readyObservation = null,
+            trackedQuadAnalysisPx = primaryCorners,
+            trackingConfidence = trackConf * 0.65f,
+            isUsingRoiTracking = isUsingRoiTracking,
+            trackedFaces = overlays,
+            registeredFacesSnapshot = allRecords,
+            rescanningSlotId = registry.rescanTargetId
+        )
+    }
+
+    /**
+     * Validated manual capture for order-independent mode: enforces full Gates 1-4 AND duplicate check.
+     */
+    fun validateOrderIndependentManualCapture(nowMs: Long): ManualCaptureDecision {
+        if (registry.isComplete) {
+            return ManualCaptureDecision.Rejected(MSG_ALL_CAPTURED)
+        }
+        val pair = lastPrimaryEvalForManual
+            ?: return ManualCaptureDecision.Rejected("Show an unscanned face of your cube clearly first.")
+        val (quad, eval) = pair
+        if (!eval.presenceOk || !eval.perspectiveUsable || !eval.grid.passed) {
+            return ManualCaptureDecision.Rejected("No valid Rubik's Cube face detected in frame.")
+        }
+        if (!eval.gate4Ok) return ManualCaptureDecision.Rejected(eval.qualityFailureReason)
+
+        val idMatch = registry.identifyCandidate(
+            labTiles = eval.labTiles,
+            provisionalColors = eval.provisionalColors,
+            classifications = eval.classifications,
+            glareRatios = eval.glareRatios
+        )
+        return when (idMatch) {
+            is FaceIdentityMatch.AlreadyScanned -> ManualCaptureDecision.Rejected(MSG_ALREADY_SCANNED)
+            is FaceIdentityMatch.AmbiguousCenter -> ManualCaptureDecision.Rejected(idMatch.reason)
+            is FaceIdentityMatch.RegistryComplete -> ManualCaptureDecision.Rejected(MSG_ALL_CAPTURED)
+            is FaceIdentityMatch.NewUniqueFace -> {
+                val rec = registry.registerFace(
+                    slotId = idMatch.targetSlotId,
+                    labTiles = eval.labTiles,
+                    provisionalColors = eval.provisionalColors,
+                    glareRatios = eval.glareRatios,
+                    sharpnessScore = eval.sharpness,
+                    nowMs = nowMs,
+                    topEdgeAngleRad = topEdgeAngleRad(quad.corners)
+                )
+                lastOrderFreeCapturedAtMs = nowMs
+                lastOrderFreeCapturedColors = eval.provisionalColors
+                lastOrderFreeCapturedLabs = eval.labTiles
+                lastPrimaryEvalForManual = null
+                pendingHolds.clear()
+                ManualCaptureDecision.AcceptedRecord(rec)
+            }
+        }
+    }
+
+    private fun buildOrderFreeEmptyFeedback(nowMs: Long, isUsingRoiTracking: Boolean): ScanFrameFeedback {
+        val allRecs = registry.allRecords()
+        val msg = if (allRecs.isNotEmpty() && lastOrderFreeCapturedAtMs > 0L && (nowMs - lastOrderFreeCapturedAtMs) < 1800L) {
+            MSG_ROTATE_FOR_ANOTHER
+        } else {
+            MSG_SEARCHING_SHORT
+        }
+        return ScanFrameFeedback(
+            scannerState = ScannerState.SEARCHING_FOR_CUBE,
+            provisionalColors = List(9) { null },
+            colorClassifications = List(9) { StickerColorClassification(null, 99.0, 0.0, false) },
+            labTiles = List(9) { CieLab(0.0, 0.0, 0.0) },
+            glareRatios = FloatArray(9),
+            sharpnessScore = 0.0,
+            quadDetected = false,
+            gridMetrics = null,
+            gateReport = ScanGateReport(false, false, false, false, false, false, true, "No cube face geometry detected"),
+            holdProgress = 0f,
+            hintMessage = msg,
+            canManualCapture = false,
+            readyObservation = null,
+            trackedQuadAnalysisPx = null,
+            trackingConfidence = 0f,
+            isUsingRoiTracking = isUsingRoiTracking,
+            trackedFaces = emptyList(),
+            registeredFacesSnapshot = allRecs,
+            rescanningSlotId = registry.rescanTargetId
+        )
+    }
+
+    private fun updatePendingHold(
+        normCenter: CieLab,
+        rawTiles: List<CieLab>,
+        isMovingFast: Boolean,
+        nowMs: Long
+    ): Pair<Float, Boolean> {
+        val existing = pendingHolds.firstOrNull { CieLab.deltaE2000(it.anchorCenterLab, normCenter) < 12.0 }
+        if (existing == null) {
+            pendingHolds.add(
+                PendingFaceHold(
+                    anchorCenterLab = normCenter,
+                    prevLabTiles = rawTiles,
+                    stableSinceMs = 0L,
+                    lastSeenMs = nowMs
+                )
+            )
+            return 0f to false
+        }
+
+        // Compute best inter-frame drift across 0°/90°/180°/270° in case corner ordering flipped
+        var bestWorstDrift = Double.POSITIVE_INFINITY
+        for (rot in ROT90_INDEX_MAPS) {
+            var worst = 0.0
+            for (i in 0 until 9) {
+                val d = CieLab.deltaE2000(existing.prevLabTiles[rot[i]], rawTiles[i])
+                if (d > worst) worst = d
+            }
+            if (worst < bestWorstDrift) bestWorstDrift = worst
+        }
+
+        existing.prevLabTiles = rawTiles
+        existing.lastSeenMs = nowMs
+        existing.anchorCenterLab = CieLab(
+            l = existing.anchorCenterLab.l * 0.7 + normCenter.l * 0.3,
+            a = existing.anchorCenterLab.a * 0.7 + normCenter.a * 0.3,
+            b = existing.anchorCenterLab.b * 0.7 + normCenter.b * 0.3
+        )
+
+        val steady = !isMovingFast && bestWorstDrift < MAX_INTERFRAME_DELTA_E
+        if (steady) {
+            if (existing.stableSinceMs == 0L) existing.stableSinceMs = nowMs
+        } else {
+            existing.stableSinceMs = 0L
+        }
+        val elapsed = if (existing.stableSinceMs > 0L) (nowMs - existing.stableSinceMs) else 0L
+        val prog = (elapsed.toFloat() / autoHoldMs.toFloat()).coerceIn(0f, 1f)
+        return prog to steady
+    }
+
+    private fun areGeometricallyCoherentCubeFaces(
+        cornersA: List<Pt2D>,
+        centerLabA: CieLab,
+        cornersB: List<Pt2D>,
+        centerLabB: CieLab
+    ): Boolean {
+        // Distinct center colors (a single physical cube cannot show two faces of identical center color!)
+        if (CieLab.deltaE2000(centerLabA, centerLabB) < 13.0) return false
+
+        val sideA = ProjectiveTransform.averageSideLength(cornersA).coerceAtLeast(1.0)
+        val sideB = ProjectiveTransform.averageSideLength(cornersB).coerceAtLeast(1.0)
+        val scaleRatio = min(sideA, sideB) / max(sideA, sideB)
+        if (scaleRatio < 0.56) return false
+
+        // Adjacent faces on the same 3D cube share an edge/corner -> minimum corner-to-corner distance is small!
+        var minCornerDist = Double.POSITIVE_INFINITY
+        for (a in cornersA) {
+            for (b in cornersB) {
+                val d = hypot(a.x - b.x, a.y - b.y)
+                if (d < minCornerDist) minCornerDist = d
+            }
+        }
+        return minCornerDist <= max(sideA, sideB) * 0.55
+    }
+
+    private fun computeRelativeDirection(ptsA: List<Pt2D>, ptsB: List<Pt2D>): RelativeFaceDirection {
+        val ax = ptsA.sumOf { it.x } * 0.25
+        val ay = ptsA.sumOf { it.y } * 0.25
+        val bx = ptsB.sumOf { it.x } * 0.25
+        val by = ptsB.sumOf { it.y } * 0.25
+        val dx = bx - ax
+        val dy = by - ay
+        return if (abs(dx) >= abs(dy)) {
+            if (dx >= 0.0) RelativeFaceDirection.RIGHT_OF else RelativeFaceDirection.LEFT_OF
+        } else {
+            if (dy >= 0.0) RelativeFaceDirection.BELOW else RelativeFaceDirection.ABOVE
+        }
     }
 
     /**
@@ -975,9 +1700,15 @@ class CubeScanPipeline(
         const val PATCH_SIZE = 300
 
         const val MSG_SEARCHING = "Looking for your Rubik's Cube..."
+        const val MSG_SEARCHING_SHORT = "Looking for your cube..."
         const val MSG_DETECTED = "Cube detected."
         const val MSG_ANALYZING = "Recognizing colors..."
+        const val MSG_RECOGNIZING_FACE = "Recognizing face..."
         const val MSG_READY = "Face recognized."
+        const val MSG_NEW_FACE_CAPTURED = "New face captured."
+        const val MSG_ALREADY_SCANNED = "This face is already scanned."
+        const val MSG_ROTATE_FOR_ANOTHER = "Rotate your cube to reveal another side."
+        const val MSG_ALL_CAPTURED = "All six faces captured."
         const val MSG_NEXT_FACE = "New face detected. Hold steady."
         const val MSG_LOW_CONFIDENCE = "Some stickers are difficult to recognize. Adjust the lighting or angle."
 

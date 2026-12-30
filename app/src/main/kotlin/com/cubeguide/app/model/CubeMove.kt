@@ -33,7 +33,7 @@ data class CubeMove(
         val facePhrase = "the ${face.plainName} face"
         return when (quarterTurns) {
             1 -> "Turn $facePhrase clockwise"
-            2 -> "Turn $facePhrase halfway around (180°)"
+            2 -> "Turn $facePhrase halfway"
             3 -> "Turn $facePhrase counterclockwise"
             else -> "Turn $facePhrase"
         }

@@ -73,6 +73,27 @@ data class CalibratedColorProfile(
     }
 }
 
+data class UnorderedFaceLab(
+    val identityId: Int,
+    val labTiles: List<CieLab>,
+    val glareRatios: FloatArray,
+    val sharpnessScore: Double
+) {
+    init {
+        require(labTiles.size == 9)
+        require(glareRatios.size == 9)
+    }
+}
+
+data class UnorderedClusterResult(
+    val faceColorIds: List<IntArray>,          // 6 arrays of 9 sticker cluster IDs (0..5), center [4] == i
+    val clusterDisplayColors: List<CubeColor>, // display CubeColor assigned to each cluster 0..5
+    val faceMargins: List<FloatArray>,         // 6 arrays of 9 Δm_i confidence margins
+    val faceAssignedDeltaE: List<FloatArray>,  // 6 arrays of 9 ΔE00 distances
+    val minCenterSeparation: Double,
+    val calibratedProfile: CalibratedColorProfile
+)
+
 data class GlobalColorResolutionResult(
     val cubeState: CubeState,
     val confidenceMargins: FloatArray,      // 54 margins Δm_i = ΔE00(2nd) - ΔE00(assigned)
@@ -129,17 +150,70 @@ object GlobalColorResolver {
 
     fun resolveAll54(observations: Map<Face, FaceLabObservation>): GlobalColorResolutionResult {
         require(observations.size == 6) { "All 6 faces are required for global color resolution" }
+        val ordered = Face.ALL.mapIndexed { idx, face ->
+            val obs = observations.getValue(face)
+            UnorderedFaceLab(
+                identityId = idx,
+                labTiles = obs.labTiles,
+                glareRatios = obs.glareRatios,
+                sharpnessScore = obs.sharpnessScore
+            )
+        }
+        val clustered = clusterUnorderedFaces(ordered)
+        val finalStickers = ArrayList<CubeColor>(54)
+        val margins = FloatArray(54)
+        val assignedDe = FloatArray(54)
+        val lowConfidence = mutableListOf<Int>()
 
-        // Gather all 54 raw CIELAB values in canonical U,R,F,D,L,B order
+        for (f in 0 until 6) {
+            val ids = clustered.faceColorIds[f]
+            val fMargins = clustered.faceMargins[f]
+            val fDe = clustered.faceAssignedDeltaE[f]
+            val obs = observations.getValue(Face.fromIndex(f))
+            for (t in 0 until 9) {
+                val gIdx = f * 9 + t
+                finalStickers.add(clustered.clusterDisplayColors[ids[t]])
+                margins[gIdx] = fMargins[t]
+                assignedDe[gIdx] = fDe[t]
+                if (t == 4) {
+                    if (clustered.minCenterSeparation < MIN_CENTER_SEPARATION_THRESHOLD) {
+                        lowConfidence.add(gIdx)
+                    }
+                } else if (fMargins[t] < MARGIN_LOW_CONFIDENCE_THRESHOLD ||
+                    fDe[t] > ABSOLUTE_DE_HIGH_THRESHOLD ||
+                    obs.glareRatios[t] > 0.28f
+                ) {
+                    lowConfidence.add(gIdx)
+                }
+            }
+        }
+
+        return GlobalColorResolutionResult(
+            cubeState = CubeState(finalStickers),
+            confidenceMargins = margins,
+            assignedDeltaE = assignedDe,
+            lowConfidenceIndices = lowConfidence.sortedBy { margins[it] },
+            minCenterSeparation = clustered.minCenterSeparation,
+            calibratedProfile = clustered.calibratedProfile
+        )
+    }
+
+    /**
+     * Order-independent and rotation-invariant global 54-sticker CIELAB + CIEDE2000 balanced
+     * Hungarian clustering. Anchors on the 6 physical center stickers in `faces` (regardless of
+     * scan order, in-plane rotation, or nonstandard color scheme) so every face `i` gets exact
+     * 9-tile cluster IDs (0..5) with exactly 9 stickers per cluster ID.
+     */
+    fun clusterUnorderedFaces(faces: List<UnorderedFaceLab>): UnorderedClusterResult {
+        require(faces.size == 6) { "All 6 unique faces are required for global clustering" }
+
         val raw54 = Array(54) { idx ->
-            val face = Face.fromIndex(idx / 9)
-            observations.getValue(face).labTiles[idx % 9]
+            faces[idx / 9].labTiles[idx % 9]
         }
 
         // Step 1: Illuminant white-point chroma adaptation anchored on brightest lowest-chroma center
-        val centerIndices = Face.ALL.map { it.centerIndex }
-        val whiteCandidateCenter = centerIndices
-            .map { raw54[it] }
+        val whiteCandidateCenter = (0 until 6)
+            .map { raw54[it * 9 + 4] }
             .minBy { lab -> (100.0 - lab.l) * 1.4 + lab.chroma * 1.8 }
         val shiftA = (whiteCandidateCenter.a * 0.65).coerceIn(-25.0, 25.0)
         val shiftB = (whiteCandidateCenter.b * 0.65).coerceIn(-25.0, 25.0)
@@ -150,9 +224,7 @@ object GlobalColorResolver {
         }
 
         // Step 2: Assign the 6 distinct center stickers to canonical display CubeColor labels
-        // via 6x6 Hungarian matching against reference palette so the 3D digital twin shows
-        // intuitive colors (White/Yellow/Red/Orange/Green/Blue) regardless of how the user started.
-        val centerLabs = Face.ALL.map { norm54[it.centerIndex] }
+        val centerLabs = (0 until 6).map { norm54[it * 9 + 4] }
         val refColors = CubeColor.ALL
         val refCentroids = refColors.map { CalibratedColorProfile.DEFAULT_PROVISIONAL.centroids.getValue(it) }
         val centerCost = Array(6) { f ->
@@ -161,9 +233,8 @@ object GlobalColorResolver {
             }
         }
         val centerColorMapping = HungarianSolver.solve(centerCost)
-        val classToCubeColor = Array(6) { f -> refColors[centerColorMapping[f]] }
+        val classToCubeColor = List(6) { f -> refColors[centerColorMapping[f]] }
 
-        // Compute minimum pairwise separation among the 6 centers
         var minCenterDe = Double.POSITIVE_INFINITY
         for (i in 0 until 6) {
             for (j in i + 1 until 6) {
@@ -179,7 +250,6 @@ object GlobalColorResolver {
             if (i % 9 != 4) nonCenterIndices[ptr++] = i
         }
 
-        // Initialize centroids at the 6 fixed center anchors
         val centroids = Array(6) { f -> centerLabs[f] }
         var assignment48 = IntArray(48)
 
@@ -199,7 +269,6 @@ object GlobalColorResolver {
             val rawAssign = HungarianSolver.solve(cost48)
             assignment48 = IntArray(48) { r -> rawAssign[r] / 8 }
 
-            // Update class centroids using assigned stickers + weighted center anchor (weight = 3)
             for (cls in 0 until 6) {
                 var sumL = centerLabs[cls].l * 3.0
                 var sumA = centerLabs[cls].a * 3.0
@@ -218,28 +287,24 @@ object GlobalColorResolver {
             }
         }
 
-        // Step 5: Assemble 54-sticker CubeState and compute per-sticker Δm_i confidence margins
-        val finalStickers = Array(54) { CubeColor.WHITE }
-        val margins = FloatArray(54) { 100f }
-        val assignedDe = FloatArray(54) { 0f }
-        val lowConfidence = mutableListOf<Int>()
+        val faceColorIds = List(6) { IntArray(9) }
+        val faceMargins = List(6) { FloatArray(9) }
+        val faceAssignedDe = List(6) { FloatArray(9) }
 
         for (f in 0 until 6) {
-            val cIdx = Face.fromIndex(f).centerIndex
-            finalStickers[cIdx] = classToCubeColor[f]
-            margins[cIdx] = minCenterDe.toFloat()
-            assignedDe[cIdx] = 0f
-            if (minCenterDe < MIN_CENTER_SEPARATION_THRESHOLD) {
-                lowConfidence.add(cIdx)
-            }
+            faceColorIds[f][4] = f
+            faceMargins[f][4] = minCenterDe.toFloat()
+            faceAssignedDe[f][4] = 0f
         }
 
         for (r in 0 until 48) {
-            val stickerIdx = nonCenterIndices[r]
+            val gIdx = nonCenterIndices[r]
+            val f = gIdx / 9
+            val t = gIdx % 9
             val assignedCls = assignment48[r]
-            finalStickers[stickerIdx] = classToCubeColor[assignedCls]
+            faceColorIds[f][t] = assignedCls
 
-            val lab = norm54[stickerIdx]
+            val lab = norm54[gIdx]
             val deAssigned = CieLab.deltaE2000(lab, centroids[assignedCls])
             var secondNearest = Double.POSITIVE_INFINITY
             for (cls in 0 until 6) {
@@ -247,18 +312,8 @@ object GlobalColorResolver {
                 val d = CieLab.deltaE2000(lab, centroids[cls])
                 if (d < secondNearest) secondNearest = d
             }
-            val margin = secondNearest - deAssigned
-            margins[stickerIdx] = margin.toFloat()
-            assignedDe[stickerIdx] = deAssigned.toFloat()
-
-            val faceObs = observations.getValue(Face.fromIndex(stickerIdx / 9))
-            val tileGlare = faceObs.glareRatios[stickerIdx % 9]
-            if (margin < MARGIN_LOW_CONFIDENCE_THRESHOLD ||
-                deAssigned > ABSOLUTE_DE_HIGH_THRESHOLD ||
-                tileGlare > 0.28f
-            ) {
-                lowConfidence.add(stickerIdx)
-            }
+            faceMargins[f][t] = (secondNearest - deAssigned).toFloat()
+            faceAssignedDe[f][t] = deAssigned.toFloat()
         }
 
         val profileMap = (0 until 6).associate { cls -> classToCubeColor[cls] to centroids[cls] }
@@ -268,11 +323,11 @@ object GlobalColorResolver {
             whiteChromaShiftB = shiftB
         )
 
-        return GlobalColorResolutionResult(
-            cubeState = CubeState(finalStickers.toList()),
-            confidenceMargins = margins,
-            assignedDeltaE = assignedDe,
-            lowConfidenceIndices = lowConfidence.sortedBy { margins[it] },
+        return UnorderedClusterResult(
+            faceColorIds = faceColorIds,
+            clusterDisplayColors = classToCubeColor,
+            faceMargins = faceMargins,
+            faceAssignedDeltaE = faceAssignedDe,
             minCenterSeparation = minCenterDe,
             calibratedProfile = calibratedProfile
         )
