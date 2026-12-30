@@ -13,6 +13,9 @@ val keystoreProps = Properties().apply {
     keystorePropsFile.inputStream().use { load(it) }
   }
 }
+val enableAbiSplits = providers.gradleProperty("enableAbiSplits")
+  .map { it.toBoolean() }
+  .getOrElse(false)
 
 android {
   namespace = "com.cubeguide.app"
@@ -20,23 +23,32 @@ android {
 
   defaultConfig {
     applicationId = "com.cubeguide.app"
-    minSdk = 28
+    minSdk = 21
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.1.0"
+    versionCode = 4
+    versionName = "1.3.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
     create("release") {
-      val ksPath = keystoreProps.getProperty("storeFile") ?: "cubeguide-release.jks"
-      val ksFile = rootProject.file(ksPath)
-      if (ksFile.exists()) {
-        storeFile = ksFile
-        storePassword = keystoreProps.getProperty("storePassword") ?: "cubeguide2026"
-        keyAlias = keystoreProps.getProperty("keyAlias") ?: "cubeguide"
-        keyPassword = keystoreProps.getProperty("keyPassword") ?: "cubeguide2026"
+      val ksPath = keystoreProps.getProperty("storeFile")
+        ?: providers.environmentVariable("RELEASE_STORE_FILE").orNull
+      val ksPass = keystoreProps.getProperty("storePassword")
+        ?: providers.environmentVariable("RELEASE_STORE_PASSWORD").orNull
+      val kAlias = keystoreProps.getProperty("keyAlias")
+        ?: providers.environmentVariable("RELEASE_KEY_ALIAS").orNull
+      val kPass = keystoreProps.getProperty("keyPassword")
+        ?: providers.environmentVariable("RELEASE_KEY_PASSWORD").orNull
+      if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && !kAlias.isNullOrBlank() && !kPass.isNullOrBlank()) {
+        val ksFile = rootProject.file(ksPath)
+        if (ksFile.exists()) {
+          storeFile = ksFile
+          storePassword = ksPass
+          keyAlias = kAlias
+          keyPassword = kPass
+        }
       }
     }
   }
@@ -46,17 +58,21 @@ android {
       isMinifyEnabled = false
       applicationIdSuffix = ".debug"
       versionNameSuffix = "-debug"
-      ndk {
-        // Include x86_64 alongside arm64-v8a for Android Emulator instrumented QA
-        abiFilters += listOf("arm64-v8a", "x86_64")
+      if (!enableAbiSplits) {
+        ndk {
+          // Support physical 64-bit/32-bit ARM phones AND x86_64/x86 Android Emulators
+          abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        }
       }
     }
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      ndk {
-        // Lean ARM64-only release specifically tailored for POCO X6 5G (garnet)
-        abiFilters += listOf("arm64-v8a")
+      if (!enableAbiSplits) {
+        ndk {
+          // All 4 verified ABIs packaged into Google Play AAB (Play delivers per-device ABI splits automatically)
+          abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        }
       }
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -67,6 +83,25 @@ android {
         signingConfig = releaseSigning
       }
     }
+  }
+
+  // Per-ABI release APK generation via: ./gradlew assembleRelease -PenableAbiSplits=true
+  // Produces app-arm64-v8a-release.apk, app-armeabi-v7a-release.apk, and app-universal-release.apk
+  if (enableAbiSplits) {
+    splits {
+      abi {
+        isEnable = true
+        reset()
+        include("arm64-v8a", "armeabi-v7a")
+        isUniversalApk = true
+      }
+    }
+  }
+
+  bundle {
+    abi { enableSplit = true }
+    density { enableSplit = true }
+    language { enableSplit = true }
   }
 
   compileOptions {
@@ -85,6 +120,11 @@ android {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
+  }
+
+  androidResources {
+    // Required so context.assets.openFd() can memory-map bundled .tflite models directly
+    noCompress += "tflite"
   }
 
   testOptions {

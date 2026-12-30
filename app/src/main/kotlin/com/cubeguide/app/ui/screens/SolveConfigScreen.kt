@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.cubeguide.app.data.UserPreferences
 import com.cubeguide.app.solver.SolveMode
+import com.cubeguide.app.system.AdaptiveRuntimeProfile
 import com.cubeguide.app.system.ThermalStateSnapshot
 import com.cubeguide.app.ui.SolveConfigUiState
 import com.cubeguide.app.ui.theme.CubeGuideColors
@@ -56,6 +57,7 @@ fun SolveConfigScreen(
     state: SolveConfigUiState,
     preferences: UserPreferences,
     thermalState: ThermalStateSnapshot,
+    runtimeProfile: AdaptiveRuntimeProfile,
     onBack: () -> Unit,
     onSelectMode: (SolveMode) -> Unit,
     onToggleAutoAdvance: (Boolean) -> Unit,
@@ -114,7 +116,7 @@ fun SolveConfigScreen(
             SolveModeCard(
                 title = "Fewest Moves",
                 badge = "Shortest Found — Near-Optimal",
-                headlineMetric = "Refined  •  ~18–19 moves  •  up to 3.5 s",
+                headlineMetric = "Refined  •  ~18–19 moves  •  up to ${"%.1f".format(runtimeProfile.fewestMovesBudgetMs / 1000.0)} s (${runtimeProfile.fewestMovesThreads}T)",
                 description = "Searches across parallel orientations to trim extra turns and displays improving length live. Labeled Near-Optimal unless mathematically proven.",
                 selected = state.selectedMode == SolveMode.FEWEST_MOVES,
                 enabled = !state.isSolving,
@@ -217,7 +219,7 @@ fun SolveConfigScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -226,7 +228,10 @@ fun SolveConfigScreen(
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(28.dp)
                     )
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         val prog = state.liveProgress
                         Text(
                             text = if (prog != null) {

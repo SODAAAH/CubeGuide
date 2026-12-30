@@ -1,6 +1,33 @@
 package com.cubeguide.app.model
 
 /**
+ * The six elementary 90° whole-cube rigid rotations expressed from the user's physical viewpoint.
+ * Every single step rotates the entire cube by strictly 90° (never a combined 180° flip).
+ */
+enum class WholeCubeQuarterTurn(
+    val axis: WholeCubeAxis,
+    val quarterTurns: Int, // strictly 1 (+90° WCA) or 3 (-90° WCA)
+    val plainInstruction: String,
+    val shortDirectionLabel: String
+) {
+    Y_LEFT(WholeCubeAxis.Y, 1, "Rotate the entire cube 90° to your left.", "90° LEFT"),
+    Y_RIGHT(WholeCubeAxis.Y, 3, "Rotate the entire cube 90° to your right.", "90° RIGHT"),
+    X_UP(WholeCubeAxis.X, 1, "Tilt the entire cube 90° upward.", "90° UPWARD"),
+    X_DOWN(WholeCubeAxis.X, 3, "Tilt the entire cube 90° downward.", "90° DOWNWARD"),
+    Z_CW(WholeCubeAxis.Z, 1, "Roll the entire cube 90° clockwise.", "90° CLOCKWISE"),
+    Z_CCW(WholeCubeAxis.Z, 3, "Roll the entire cube 90° counterclockwise.", "90° COUNTERCLOCKWISE");
+
+    fun inverse(): WholeCubeQuarterTurn = when (this) {
+        Y_LEFT -> Y_RIGHT
+        Y_RIGHT -> Y_LEFT
+        X_UP -> X_DOWN
+        X_DOWN -> X_UP
+        Z_CW -> Z_CCW
+        Z_CCW -> Z_CW
+    }
+}
+
+/**
  * Exact 24 rigid whole-cube 3D rotations (chiral octahedral group O, order 24).
  *
  * Each CubeOrientation maps canonical cube coordinates into the user's current held view:
@@ -65,6 +92,79 @@ data class CubeOrientation(
 
         fun findByFrontAndUp(front: Face, up: Face): CubeOrientation? =
             ALL_24.firstOrNull { it.frontFace == front && it.upFace == up }
+
+        private val permToOrientation: Map<List<Int>, CubeOrientation> by lazy {
+            ALL_24.associateBy { it.stickerPermutation.toList() }
+        }
+
+        private val quarterTurnGenerators: Map<WholeCubeQuarterTurn, IntArray> by lazy {
+            val x = genX()
+            val y = genY()
+            val z = genZ()
+            mapOf(
+                WholeCubeQuarterTurn.Y_LEFT to y,
+                WholeCubeQuarterTurn.Y_RIGHT to compose(y, compose(y, y)),
+                WholeCubeQuarterTurn.X_UP to x,
+                WholeCubeQuarterTurn.X_DOWN to compose(x, compose(x, x)),
+                WholeCubeQuarterTurn.Z_CW to z,
+                WholeCubeQuarterTurn.Z_CCW to compose(z, compose(z, z))
+            )
+        }
+
+        /**
+         * Applies exactly ONE 90° whole-cube rigid rotation from the user's viewing perspective
+         * onto `orientation`, returning the exact resulting `CubeOrientation`.
+         */
+        fun applyWholeCubeQuarterTurn(
+            orientation: CubeOrientation,
+            turn: WholeCubeQuarterTurn
+        ): CubeOrientation {
+            val gen = quarterTurnGenerators.getValue(turn)
+            val nextPerm = compose(gen, orientation.stickerPermutation)
+            return permToOrientation.getValue(nextPerm.toList())
+        }
+
+        /**
+         * Computes the shortest exact sequence of elementary 90° whole-cube rotations (0 to 3 steps)
+         * transforming `from` into `to` via BFS over the 24-orientation Cayley graph.
+         * Prefers intuitive yaw (left/right) and pitch (up/down) turns before roll (Z).
+         */
+        fun shortestQuarterTurnPath(
+            from: CubeOrientation,
+            to: CubeOrientation
+        ): List<WholeCubeQuarterTurn> {
+            if (from.id == to.id) return emptyList()
+            val visited = BooleanArray(24)
+            val parentId = IntArray(24) { -1 }
+            val parentTurn = arrayOfNulls<WholeCubeQuarterTurn>(24)
+            val queue = ArrayDeque<CubeOrientation>()
+            visited[from.id] = true
+            queue.add(from)
+
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                for (turn in WholeCubeQuarterTurn.entries) {
+                    val next = applyWholeCubeQuarterTurn(cur, turn)
+                    if (!visited[next.id]) {
+                        visited[next.id] = true
+                        parentId[next.id] = cur.id
+                        parentTurn[next.id] = turn
+                        if (next.id == to.id) {
+                            val path = ArrayList<WholeCubeQuarterTurn>(3)
+                            var walk = to.id
+                            while (walk != from.id && walk >= 0) {
+                                path.add(parentTurn[walk]!!)
+                                walk = parentId[walk]
+                            }
+                            path.reverse()
+                            return path
+                        }
+                        queue.add(next)
+                    }
+                }
+            }
+            return emptyList()
+        }
 
         /**
          * Scores an observed 9-sticker front face against all 24 rigid rotations of `expectedState`.

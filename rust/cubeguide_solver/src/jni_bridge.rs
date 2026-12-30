@@ -142,20 +142,22 @@ pub extern "system" fn Java_com_cubeguide_app_solver_NativeSolverBridge_nativeSo
             match (env.get_java_vm(), env.new_global_ref(&progress_callback)) {
                 (Ok(vm), Ok(cb_ref)) => {
                     let cb_arc: Arc<GlobalRef> = Arc::new(cb_ref);
-                    Some(Arc::new(move |best_len: usize, probes: u64, elapsed_ms: u64| {
-                        if let Ok(mut thread_env) = vm.attach_current_thread() {
-                            let _ = thread_env.call_method(
-                                cb_arc.as_obj(),
-                                "onBestLengthFound",
-                                "(IJJ)V",
-                                &[
-                                    JValue::Int(best_len as jint),
-                                    JValue::Long(probes as jlong),
-                                    JValue::Long(elapsed_ms as jlong),
-                                ],
-                            );
-                        }
-                    }))
+                    Some(Arc::new(
+                        move |best_len: usize, probes: u64, elapsed_ms: u64| {
+                            if let Ok(mut thread_env) = vm.attach_current_thread() {
+                                let _ = thread_env.call_method(
+                                    cb_arc.as_obj(),
+                                    "onBestLengthFound",
+                                    "(IJJ)V",
+                                    &[
+                                        JValue::Int(best_len as jint),
+                                        JValue::Long(probes as jlong),
+                                        JValue::Long(elapsed_ms as jlong),
+                                    ],
+                                );
+                            }
+                        },
+                    ))
                 }
                 _ => None,
             }

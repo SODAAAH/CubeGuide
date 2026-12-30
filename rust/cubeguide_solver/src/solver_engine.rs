@@ -117,15 +117,29 @@ impl SolverError {
     pub fn message(&self) -> String {
         match self {
             SolverError::InvalidLength => "Cube string must be exactly 54 facelets.".into(),
-            SolverError::InvalidCentersOrCounts => "Centers must be 6 distinct colors with exactly 9 stickers each.".into(),
-            SolverError::InvalidEdgeInventory => "Invalid edge inventory: duplicate or missing edge piece.".into(),
-            SolverError::InvalidEdgeOrientation => "Edge orientation sum is odd (flipped edge).".into(),
-            SolverError::InvalidCornerInventory => "Invalid corner inventory: duplicate or missing corner piece.".into(),
-            SolverError::InvalidCornerOrientation => "Corner orientation sum is not divisible by 3 (twisted corner).".into(),
-            SolverError::InvalidParity => "Corner and edge permutation parities do not match.".into(),
+            SolverError::InvalidCentersOrCounts => {
+                "Centers must be 6 distinct colors with exactly 9 stickers each.".into()
+            }
+            SolverError::InvalidEdgeInventory => {
+                "Invalid edge inventory: duplicate or missing edge piece.".into()
+            }
+            SolverError::InvalidEdgeOrientation => {
+                "Edge orientation sum is odd (flipped edge).".into()
+            }
+            SolverError::InvalidCornerInventory => {
+                "Invalid corner inventory: duplicate or missing corner piece.".into()
+            }
+            SolverError::InvalidCornerOrientation => {
+                "Corner orientation sum is not divisible by 3 (twisted corner).".into()
+            }
+            SolverError::InvalidParity => {
+                "Corner and edge permutation parities do not match.".into()
+            }
             SolverError::Cancelled => "Solve cancelled.".into(),
             SolverError::NoSolutionFound => "No valid solution found within budget.".into(),
-            SolverError::ReplayVerificationFailed(m) => format!("Internal replay verification failed: {}", m),
+            SolverError::ReplayVerificationFailed(m) => {
+                format!("Internal replay verification failed: {}", m)
+            }
         }
     }
 }
@@ -163,7 +177,9 @@ pub fn validate_facelet(facelet: &str) -> Result<Cubie, SolverError> {
     }
     // Verify 6 distinct center stickers explicitly before cubie conversion
     let bytes = facelet.as_bytes();
-    let centers = [bytes[4], bytes[13], bytes[22], bytes[31], bytes[40], bytes[49]];
+    let centers = [
+        bytes[4], bytes[13], bytes[22], bytes[31], bytes[40], bytes[49],
+    ];
     for i in 0..6 {
         for j in (i + 1)..6 {
             if centers[i] == centers[j] {
@@ -270,9 +286,14 @@ impl CubeSolver for Min2PhaseSolver {
         }
 
         match request.mode {
-            SolveMode::FastPractical => {
-                self.solve_fast_practical(&request.facelet, &cc, request.budget_ms, started, cancel, on_progress)
-            }
+            SolveMode::FastPractical => self.solve_fast_practical(
+                &request.facelet,
+                &cc,
+                request.budget_ms,
+                started,
+                cancel,
+                on_progress,
+            ),
             SolveMode::FewestMoves => self.solve_fewest_moves(
                 &request.facelet,
                 &cc,

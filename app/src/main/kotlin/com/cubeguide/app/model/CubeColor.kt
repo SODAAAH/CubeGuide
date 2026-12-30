@@ -60,7 +60,7 @@ enum class CubeColor(
 ) {
     WHITE(Face.U, "White", 0xFFF8FAFC, floatArrayOf(0.973f, 0.980f, 0.988f), "\u25CF", true),   // ●
     RED(Face.R, "Red", 0xFFDC2626, floatArrayOf(0.863f, 0.149f, 0.149f), "\u25B2", false),       // ▲
-    GREEN(Face.F, "Green", 0xFF15803D, floatArrayOf(0.082f, 0.502f, 0.239f), "\u25A0", false),   // ■
+    GREEN(Face.F, "Green", 0xFF16A34A, floatArrayOf(0.125f, 0.655f, 0.318f), "\u25A0", false),   // ■
     YELLOW(Face.D, "Yellow", 0xFFFACC15, floatArrayOf(0.980f, 0.800f, 0.082f), "\u25CB", true),  // ○
     ORANGE(Face.L, "Orange", 0xFFF97316, floatArrayOf(0.976f, 0.451f, 0.086f), "\u25C6", true),  // ◆
     BLUE(Face.B, "Blue", 0xFF2563EB, floatArrayOf(0.145f, 0.388f, 0.922f), "\u2715", false);     // ✕

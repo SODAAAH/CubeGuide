@@ -24,7 +24,7 @@ object CubeGuideColors {
     val ErrorRed = Color(0xFFF43F5E)
     val DestructiveFill = Color(0xFFC81E3A)
 
-    // WCAG AA >= 4.5:1 over worst-case sunlit pure-white camera frames
-    val HudScrim = Color(0xCC0A0D12)       // rgba(10, 13, 18, 0.80)
-    val HudScrimRim = Color(0x1AFFFFFF)    // 10% white hairline rim
+    // High-opacity scrim (>= 91%) prevents bright white walls from bleeding through bottom sheets
+    val HudScrim = Color(0xE80A0D12)       // rgba(10, 13, 18, 0.91)
+    val HudScrimRim = Color(0x24FFFFFF)    // 14% white hairline rim
 }

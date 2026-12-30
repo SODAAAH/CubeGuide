@@ -36,21 +36,34 @@ import kotlin.math.roundToInt
  *   immediate automatic fallback to full-frame search on miss or periodic refresh.
  * - Synchronizes detected quad coordinates to PreviewView via PreviewToAnalysisMapper so the
  *   dynamic overlay polygon hugs the physical cube under FILL_CENTER scaling.
- * - Falls back cleanly to pure-Kotlin FullFrameCubeLocator if OpenCV native libs fail to initialize.
+ * - Live camera frame analysis requires OpenCV initialization (`OpenCvInitializer.ensureInitialized()`);
+ *   if OpenCV is unavailable, `analyzeFrame` returns `null`. `FullFrameCubeLocator` provides
+ *   pure-Kotlin clustering/convex-hull helpers and enables headless JVM CV tests.
  */
 class CubeFaceAnalyzer(
     autoHoldMs: Long = 460L,
     colorConfig: ColorCalibrationConfig = ColorCalibrationConfig(),
-    private val orderIndependentMode: Boolean = true
+    private val orderIndependentMode: Boolean = true,
+    private val neuralDetector: com.cubeguide.app.vision.hybrid.NeuralFaceKeypointDetector? = null
 ) {
     private val yuvConverter = CameraYuvConverter()
     private val pipeline = CubeScanPipeline(autoHoldMs = autoHoldMs, colorConfig = colorConfig)
     private val tracker = FullFrameQuadTracker()
+    private val opticalFlowTracker = com.cubeguide.app.vision.hybrid.OpticalFlowCornerTracker()
+    private val redetectScheduler = com.cubeguide.app.vision.hybrid.HybridRedetectionScheduler()
     private val kotlinFallbackLocator = FullFrameCubeLocator()
 
-    private val warpedPatch = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
-    private val blurredPatch = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
+    private val nativeLock = Any()
+    @Volatile private var isClosing = false
+    private var matsReleased = false
+
+    private var warpedPatch: Mat? = null
+    private var blurredPatch: Mat? = null
     private var fullFrameRgbScratch = ByteArray(0)
+
+    fun markClosing() {
+        isClosing = true
+    }
 
     private var lastAnalyzedMs: Long = 0L
     private var lastLogMs: Long = 0L
@@ -114,18 +127,36 @@ class CubeFaceAnalyzer(
     fun analyzeFrame(
         image: ImageProxy,
         minIntervalMs: Long = 45L,
-        maxCandidates: Int = 6
+        maxCandidates: Int = 6,
+        enableMultiScaleHalfPass: Boolean = true,
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null
     ): ScanFrameFeedback? {
+        if (isClosing) return null
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastAnalyzedMs < minIntervalMs) return null
+
+        synchronized(nativeLock) {
+            if (isClosing || matsReleased) return null
+            return analyzeFrameLocked(image, nowMs, maxCandidates, enableMultiScaleHalfPass, runtimeProfile)
+        }
+    }
+
+    private fun analyzeFrameLocked(
+        image: ImageProxy,
+        nowMs: Long,
+        maxCandidates: Int,
+        enableMultiScaleHalfPass: Boolean,
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?
+    ): ScanFrameFeedback? {
         lastAnalyzedMs = nowMs
 
         val t0 = System.nanoTime()
         val openCvReady = OpenCvInitializer.ensureInitialized()
-        if (!openCvReady) return null
+        if (!openCvReady || isClosing) return null
 
         val step = if (image.width >= 1000 || image.height >= 1000) 2 else 1
         val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return null
+        if (rgb.empty()) return null
         val w = rgb.cols()
         val h = rgb.rows()
         if (w < 120 || h < 120) return null
@@ -142,13 +173,63 @@ class CubeFaceAnalyzer(
         val plan = tracker.nextSearchPlan(w, h, visibleBounds, nowMs)
         var usedRoi = !plan.isFullFrame
 
-        var rawQuads = detectCandidatesInRect(
-            fullRgb = rgb,
-            searchRect = plan.searchRoi,
-            maxCandidates = maxCandidates,
-            tracker = tracker,
-            nowMs = nowMs
-        )
+        // Stage D: Continuous Pyramidal Lucas-Kanade Optical Flow corner tracking between periodic redetections
+        val flowResult = if (usedRoi && opticalFlowTracker.hasTrack()) {
+            opticalFlowTracker.track(rgb)
+        } else {
+            null
+        }
+        val flowAction = if (runtimeProfile != null) {
+            redetectScheduler.decide(
+                hasActiveFlowTrack = flowResult != null,
+                flowConfidence = flowResult?.confidence ?: 0f,
+                sceneChangedSignificantly = (flowResult?.meanDisplacementPx ?: 0.0) > 22.0,
+                profile = runtimeProfile,
+                nowMs = nowMs
+            )
+        } else {
+            if (flowResult != null && flowResult.confidence >= 0.72f) {
+                com.cubeguide.app.vision.hybrid.HybridFrameAction.TRACK_WITH_OPTICAL_FLOW
+            } else {
+                com.cubeguide.app.vision.hybrid.HybridFrameAction.RUN_FULL_REDETECTION
+            }
+        }
+
+        var rawQuads = if (flowAction == com.cubeguide.app.vision.hybrid.HybridFrameAction.TRACK_WITH_OPTICAL_FLOW && flowResult != null) {
+            listOf(
+                RawQuadCandidate(
+                    corners = flowResult.corners,
+                    priorScore = flowResult.confidence.toDouble(),
+                    source = "optical-flow-lk"
+                )
+            )
+        } else {
+            val neuralQuads = if (runtimeProfile?.allowNeuralInference == true &&
+                neuralDetector?.status?.isModelLoaded == true
+            ) {
+                val needed = w * h * 3
+                if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
+                rgb.get(0, 0, fullFrameRgbScratch)
+                neuralDetector.detect(PatchRgb(w, h, fullFrameRgbScratch), maxFaces = 3).map { nf ->
+                    RawQuadCandidate(
+                        corners = nf.cornersPx,
+                        priorScore = (nf.faceConfidence * nf.landmarkConfidence * (1f - nf.occlusionScore)).toDouble(),
+                        source = "litert-mbv3-keypoints"
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            val cvQuads = detectCandidatesInRect(
+                fullRgb = rgb,
+                searchRect = plan.searchRoi,
+                maxCandidates = maxCandidates,
+                tracker = tracker,
+                nowMs = nowMs,
+                enableMultiScaleHalfPass = enableMultiScaleHalfPass
+            )
+            if (neuralQuads.isEmpty()) cvQuads else (neuralQuads + cvQuads)
+        }
 
         // When stably tracking, include the motion-predicted quad as a live-verified candidate
         // so single-frame edge ripples on stickerless cubes NEVER cause flicker or reset holdProgress.
@@ -177,7 +258,8 @@ class CubeFaceAnalyzer(
                 searchRect = fullVisibleRect,
                 maxCandidates = maxCandidates,
                 tracker = tracker,
-                nowMs = nowMs
+                nowMs = nowMs,
+                enableMultiScaleHalfPass = enableMultiScaleHalfPass
             )
             faceCandidates = warpOpenCvCandidates(rgb, rawQuads, visibleBounds)
             evaluatedAnyValid = hasVerifiedCandidate(faceCandidates)
@@ -244,6 +326,15 @@ class CubeFaceAnalyzer(
                 }
             )
         }
+        // Seed continuous optical flow tracker whenever a Gate 1+2 verified face locks cleanly
+        if (fb.quadDetected && fb.trackedQuadAnalysisPx != null && fb.trackedQuadAnalysisPx.size == 4) {
+            if (!usedRoi || flowResult == null) {
+                opticalFlowTracker.seed(rgb, fb.trackedQuadAnalysisPx)
+            }
+        } else if (!fb.quadDetected) {
+            opticalFlowTracker.reset()
+        }
+
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
         if (fb.scannerState != lastLoggedState || (nowMs - lastLogMs) >= 500L) {
             lastLoggedState = fb.scannerState
@@ -289,7 +380,8 @@ class CubeFaceAnalyzer(
         searchRect: PixelRect,
         maxCandidates: Int,
         tracker: FullFrameQuadTracker,
-        nowMs: Long
+        nowMs: Long,
+        enableMultiScaleHalfPass: Boolean = true
     ): List<RawQuadCandidate> {
         val rx = searchRect.x.coerceIn(0, fullRgb.cols() - 1)
         val ry = searchRect.y.coerceIn(0, fullRgb.rows() - 1)
@@ -302,7 +394,8 @@ class CubeFaceAnalyzer(
             detectCandidateFaceQuads(
                 roiRgb = roi,
                 fullFrameArea = fullRgb.cols().toDouble() * fullRgb.rows().toDouble(),
-                maxCandidates = maxCandidates + 4
+                maxCandidates = maxCandidates + 4,
+                enableMultiScaleHalfPass = enableMultiScaleHalfPass
             )
         } finally {
             roi.release()
@@ -325,7 +418,10 @@ class CubeFaceAnalyzer(
         rawCandidates: List<RawQuadCandidate>,
         visibleBounds: VisibleAnalysisBounds?
     ): List<FaceCandidate> {
+        if (isClosing || matsReleased || fullRgb.empty() || rawCandidates.isEmpty()) return emptyList()
         val pSize = CubeScanPipeline.PATCH_SIZE
+        val warped = warpedPatch ?: Mat(pSize, pSize, CvType.CV_8UC3).also { warpedPatch = it }
+        val blurred = blurredPatch ?: Mat(pSize, pSize, CvType.CV_8UC3).also { blurredPatch = it }
         val dstMat = MatOfPoint2f(
             Point(0.0, 0.0),
             Point(pSize - 1.0, 0.0),
@@ -335,16 +431,19 @@ class CubeFaceAnalyzer(
         val out = ArrayList<FaceCandidate>(rawCandidates.size)
         try {
             for (raw in rawCandidates) {
+                if (isClosing || fullRgb.empty()) break
                 val srcPts = Array(4) { i -> Point(raw.corners[i].x, raw.corners[i].y) }
                 val srcMat = MatOfPoint2f(*srcPts)
                 val homography = Imgproc.getPerspectiveTransform(srcMat, dstMat)
-                Imgproc.warpPerspective(fullRgb, warpedPatch, homography, Size(pSize.toDouble(), pSize.toDouble()))
+                Imgproc.warpPerspective(fullRgb, warped, homography, Size(pSize.toDouble(), pSize.toDouble()))
                 srcMat.release()
                 homography.release()
 
-                Imgproc.medianBlur(warpedPatch, blurredPatch, 3)
+                if (warped.empty()) continue
+                Imgproc.medianBlur(warped, blurred, 3)
+                if (blurred.empty()) continue
                 val bytes = ByteArray(pSize * pSize * 3)
-                blurredPatch.get(0, 0, bytes)
+                blurred.get(0, 0, bytes)
 
                 val quad = QuadGeometry(
                     corners = raw.corners,
@@ -368,10 +467,18 @@ class CubeFaceAnalyzer(
     }
 
     fun release() {
-        yuvConverter.release()
-        warpedPatch.release()
-        blurredPatch.release()
-        fullFrameRgbScratch = ByteArray(0)
+        isClosing = true
+        synchronized(nativeLock) {
+            if (matsReleased) return
+            matsReleased = true
+            opticalFlowTracker.release()
+            yuvConverter.release()
+            warpedPatch?.release()
+            warpedPatch = null
+            blurredPatch?.release()
+            blurredPatch = null
+            fullFrameRgbScratch = ByteArray(0)
+        }
     }
 
     companion object {
@@ -393,13 +500,14 @@ class CubeFaceAnalyzer(
         internal fun detectCandidateFaceQuads(
             roiRgb: Mat,
             fullFrameArea: Double = roiRgb.cols().toDouble() * roiRgb.rows().toDouble(),
-            maxCandidates: Int = 10
+            maxCandidates: Int = 10,
+            enableMultiScaleHalfPass: Boolean = true
         ): List<RawQuadCandidate> {
             val candidates = ArrayList<RawQuadCandidate>(20)
             extractAtScale(roiRgb, scaleBack = 1.0, fullFrameArea = fullFrameArea, out = candidates)
 
-            // Multi-scale 0.5x pass only on larger inputs (>480px); 360x640 is already 2x subsampled
-            if (roiRgb.cols() >= 480 && roiRgb.rows() >= 480) {
+            // Multi-scale 0.5x pass only on larger inputs (>480px) when enabled by capability tier
+            if (enableMultiScaleHalfPass && roiRgb.cols() >= 480 && roiRgb.rows() >= 480) {
                 val half = Mat()
                 try {
                     Imgproc.resize(roiRgb, half, Size(roiRgb.cols() * 0.5, roiRgb.rows() * 0.5), 0.0, 0.0, Imgproc.INTER_AREA)

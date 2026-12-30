@@ -6,19 +6,25 @@ import androidx.lifecycle.viewModelScope
 import com.cubeguide.app.CubeGuideApplication
 import com.cubeguide.app.data.SolveHistoryRecord
 import com.cubeguide.app.data.UserPreferences
+import com.cubeguide.app.model.AnimationSpeed
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeOrientation
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.CubeValidator
 import com.cubeguide.app.model.Face
+import com.cubeguide.app.model.OrientationGuidanceMachine
+import com.cubeguide.app.model.OrientationGuidanceSnapshot
+import com.cubeguide.app.model.OrientationGuidanceState
 import com.cubeguide.app.model.UnifiedMoveInstruction
 import com.cubeguide.app.model.ValidationResult
 import com.cubeguide.app.solver.OptimalityStatus
 import com.cubeguide.app.solver.SolveMode
 import com.cubeguide.app.solver.SolveOutcome
 import com.cubeguide.app.solver.SolveProgress
+import com.cubeguide.app.system.AdaptiveRuntimeProfile
 import com.cubeguide.app.system.ThermalStateSnapshot
+import com.cubeguide.app.vision.camera.CameraHardwareProfile
 import com.cubeguide.app.vision.camera.NormPoint
 import com.cubeguide.app.vision.color.CalibratedColorProfile
 import com.cubeguide.app.vision.color.FaceLabObservation
@@ -119,7 +125,16 @@ data class ArSolvingUiState(
     val lastOrientationMatchScore: Int = 0,
     val showOrientationAssistant: Boolean = false,
     val orientationAssistantDismissedManually: Boolean = false,
-    val showObservedWrongCube: Boolean = false
+    val showObservedWrongCube: Boolean = false,
+    val animationSpeed: AnimationSpeed = AnimationSpeed.NORMAL,
+    val demoPaused: Boolean = false,
+    val demoExpanded: Boolean = false,
+    val lastVerifiedNotice: String? = null,
+    val orientationGuidance: OrientationGuidanceSnapshot = OrientationGuidanceMachine().start(
+        canonicalState = initialState,
+        current = verification.activeOrientation,
+        target = verification.activeOrientation
+    )
 ) {
     val currentCanonicalState: CubeState
         get() = stepStates.getOrElse(currentStepIndex) { initialState }
@@ -153,8 +168,8 @@ data class ArSolvingUiState(
     val orientationCorrectionInstruction: UnifiedMoveInstruction
         get() = UnifiedMoveInstruction.buildOrientationCorrection(
             canonicalState = currentCanonicalState,
-            currentOrientation = verification.activeOrientation,
-            targetOrientation = verification.activeOrientation,
+            currentOrientation = orientationGuidance.currentOrientation,
+            targetOrientation = orientationGuidance.targetOrientation,
             stepIndex = currentStepIndex,
             totalSteps = totalSteps
         )
@@ -178,6 +193,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val historyDb = app.historyDb
     private val prefsRepo = app.preferencesRepository
     private val thermalGov = app.thermalGovernor
+    private val deviceCaps = app.deviceCapabilities
     private val feedback = app.feedbackController
 
     private val _screen = MutableStateFlow(AppScreen.HOME)
@@ -191,6 +207,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val history: StateFlow<List<SolveHistoryRecord>> = historyDb.records
     val thermalState: StateFlow<ThermalStateSnapshot> = thermalGov.thermalState
+    val runtimeProfile: StateFlow<AdaptiveRuntimeProfile> = deviceCaps.profile
 
     private val _scanner = MutableStateFlow(ScannerUiState())
     val scanner: StateFlow<ScannerUiState> = _scanner.asStateFlow()
@@ -208,16 +225,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val solvedSummary: StateFlow<SolvedSummaryUiState> = _solvedSummary.asStateFlow()
 
     private val moveVerifier = MoveVerificationMachine()
+    private val orientationMachine = OrientationGuidanceMachine(settleWindowMs = 260L)
     private var solveJob: Job? = null
     private var arTimerJob: Job? = null
+    private var verifiedAdvanceJob: Job? = null
     private var focusNonce = 0
     private var didCheckDirectCamera = false
 
     init {
-        // Periodic thermal polling (strictly >= 11s interval inside ThermalGovernor)
+        // Periodic thermal & memory pressure polling (strictly >= 11s interval inside ThermalGovernor)
         viewModelScope.launch {
             while (isActive) {
-                thermalGov.refreshIfDue()
+                val snap = thermalGov.refreshIfDue()
+                deviceCaps.updateThermalTier(snap.tier)
+                deviceCaps.refreshMemoryPressure()
                 delay(12_000L)
             }
         }
@@ -272,6 +293,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onScannerHardwareInfo(levelName: String) {
         _scanner.update { it.copy(cameraHardwareLevel = levelName) }
+    }
+
+    fun onCameraHardwareInspected(profile: CameraHardwareProfile) {
+        deviceCaps.updateCameraProfile(profile)
+        _scanner.update { it.copy(cameraHardwareLevel = profile.hardwareLevelName) }
     }
 
     fun setScannerAeAwbLocked(locked: Boolean) {
@@ -532,8 +558,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         val mode = _solveConfig.value.selectedMode
         val thermal = thermalGov.refreshIfDue()
-        val budgetMs = if (mode == SolveMode.FEWEST_MOVES) 3500L else 250L
-        val maxThreads = if (mode == SolveMode.FEWEST_MOVES) thermal.tier.solverThreads else 1
+        deviceCaps.updateThermalTier(thermal.tier)
+        deviceCaps.refreshMemoryPressure()
+        val activeProfile = deviceCaps.currentProfile
+        val budgetMs = if (mode == SolveMode.FEWEST_MOVES) activeProfile.fewestMovesBudgetMs else 250L
+        val maxThreads = if (mode == SolveMode.FEWEST_MOVES) activeProfile.fewestMovesThreads else activeProfile.fastSolverThreads
 
         _solveConfig.update { it.copy(isSolving = true, liveProgress = null, errorMessage = null) }
 
@@ -597,6 +626,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         moveVerifier.resetForStep(CubeOrientation.IDENTITY)
         val initialSnap = moveVerifier.currentSnapshot(states[0], result.moves.firstOrNull())
+        val initialOri = orientationMachine.start(states[0], CubeOrientation.IDENTITY, CubeOrientation.IDENTITY)
 
         _arSolving.value = ArSolvingUiState(
             initialState = result.initialState,
@@ -611,7 +641,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             optimality = result.optimality,
             solveMode = result.mode,
             solveComputeMs = result.elapsedMs,
-            elapsedMs = 0L
+            elapsedMs = 0L,
+            orientationGuidance = initialOri
         )
         _screen.value = AppScreen.AR_SOLVING
         startArTimer()
@@ -644,42 +675,86 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _arSolving.value
         if ((cur.isPaused && !cur.showOrientationAssistant) || cur.isReplanning || _screen.value != AppScreen.AR_SOLVING) return
 
-        val snap = moveVerifier.onObservation(
-            canonicalCurrentState = cur.currentCanonicalState,
-            canonicalTargetMove = cur.currentCanonicalMove,
-            observedFront9 = pose.observedFrontColors,
-            trackingStatus = pose.status,
-            autoAdvanceEnabled = preferences.value.autoAdvanceVerification && !cur.showOrientationAssistant,
-            nowMs = pose.timestampMs
-        )
-
-        val prevState = cur.verification.state
-        val shouldExpandMini = pose.status != TrackingStatus.LOCKED_6DOF || snap.isHiddenBackFace
         val lockedQuad = if (pose.status == TrackingStatus.LOCKED_6DOF) pose.trackedQuadPreviewNorm else null
 
-        // Auto-dismiss Orientation Assistant as soon as camera confidently recognizes the held orientation
-        if (cur.showOrientationAssistant &&
-            pose.status == TrackingStatus.LOCKED_6DOF &&
-            pose.orientationMatchScore >= 8 &&
-            snap.state == VerificationState.WAITING
-        ) {
-            feedback.tickHaptic(preferences.value.hapticsEnabled)
+        // Step-by-step Whole-Cube Orientation Verification while Orientation Assistant is active
+        if (cur.showOrientationAssistant) {
+            val prevOriState = cur.orientationGuidance.state
+            val prevCompleted = cur.orientationGuidance.completedStepCount
+            val oriSnap = orientationMachine.onCameraObservation(
+                canonicalState = cur.currentCanonicalState,
+                observedFront9 = pose.observedFrontColors,
+                trackingStatus = pose.status,
+                nowMs = pose.timestampMs
+            )
+
+            if (oriSnap.state == OrientationGuidanceState.TARGET_ORIENTATION_REACHED) {
+                feedback.successHaptic(preferences.value.hapticsEnabled)
+                moveVerifier.resetForStep(oriSnap.targetOrientation)
+                val syncedVer = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
+                _arSolving.update {
+                    it.copy(
+                        trackingStatus = pose.status,
+                        trackedQuadPreviewNorm = lockedQuad,
+                        lastOrientationMatchScore = pose.orientationMatchScore,
+                        verification = syncedVer,
+                        orientationGuidance = oriSnap,
+                        showOrientationAssistant = false,
+                        orientationAssistantDismissedManually = false,
+                        isPaused = false,
+                        lastVerifiedNotice = "Cube position matched!"
+                    )
+                }
+                scheduleClearVerifiedNotice()
+                return
+            }
+
+            if (oriSnap.state == OrientationGuidanceState.ROTATION_CONFIRMED && oriSnap.completedStepCount > prevCompleted) {
+                feedback.tickHaptic(preferences.value.hapticsEnabled)
+                val nextShow = orientationMachine.beginShowingNextStep(cur.currentCanonicalState)
+                _arSolving.update {
+                    it.copy(
+                        trackingStatus = pose.status,
+                        trackedQuadPreviewNorm = lockedQuad,
+                        lastOrientationMatchScore = pose.orientationMatchScore,
+                        orientationGuidance = nextShow
+                    )
+                }
+                nextShow.activeStep?.let { step ->
+                    feedback.speakIfEnabled(step.shortTitle, preferences.value.voiceCoachingEnabled)
+                }
+                return
+            }
+
+            if (oriSnap.state == OrientationGuidanceState.WRONG_ORIENTATION && prevOriState != OrientationGuidanceState.WRONG_ORIENTATION) {
+                feedback.warningDoubleHaptic(preferences.value.hapticsEnabled)
+            }
+
             _arSolving.update {
                 it.copy(
                     trackingStatus = pose.status,
-                    verification = snap,
                     trackedQuadPreviewNorm = lockedQuad,
                     lastOrientationMatchScore = pose.orientationMatchScore,
-                    showOrientationAssistant = false,
-                    orientationAssistantDismissedManually = false,
-                    isPaused = false,
-                    miniCubeExpanded = shouldExpandMini
+                    orientationGuidance = oriSnap
                 )
             }
             return
         }
 
+        val snap = moveVerifier.onObservation(
+            canonicalCurrentState = cur.currentCanonicalState,
+            canonicalTargetMove = cur.currentCanonicalMove,
+            observedFront9 = pose.observedFrontColors,
+            trackingStatus = pose.status,
+            autoAdvanceEnabled = preferences.value.autoAdvanceVerification,
+            nowMs = pose.timestampMs
+        )
+
+        val prevState = cur.verification.state
+        val shouldExpandMini = pose.status != TrackingStatus.LOCKED_6DOF || snap.isHiddenBackFace
+
         if (snap.state == VerificationState.CONFIRMED && prevState != VerificationState.CONFIRMED) {
+            feedback.successHaptic(preferences.value.hapticsEnabled)
             _arSolving.update {
                 it.copy(
                     trackingStatus = pose.status,
@@ -688,10 +763,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     lastOrientationMatchScore = pose.orientationMatchScore,
                     showWrongMoveCorrectionArrow = false,
                     showObservedWrongCube = false,
-                    miniCubeExpanded = shouldExpandMini
+                    miniCubeExpanded = shouldExpandMini,
+                    lastVerifiedNotice = "Move verified!"
                 )
             }
-            nextStep(fromAutoVerify = true)
+            verifiedAdvanceJob?.cancel()
+            verifiedAdvanceJob = viewModelScope.launch {
+                delay(420L)
+                nextStep(fromAutoVerify = true)
+            }
             return
         }
 
@@ -715,6 +795,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             prevState != VerificationState.DESYNCHRONIZED &&
             !cur.orientationAssistantDismissedManually
 
+        val updatedOri = if (openAssistantForDesync) {
+            orientationMachine.start(
+                canonicalState = cur.currentCanonicalState,
+                current = snap.activeOrientation,
+                target = CubeOrientation.IDENTITY
+            )
+        } else {
+            cur.orientationGuidance
+        }
+
         _arSolving.update {
             it.copy(
                 trackingStatus = pose.status,
@@ -722,12 +812,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 trackedQuadPreviewNorm = lockedQuad,
                 lastOrientationMatchScore = pose.orientationMatchScore,
                 showOrientationAssistant = it.showOrientationAssistant || openAssistantForDesync,
+                orientationGuidance = updatedOri,
                 miniCubeExpanded = shouldExpandMini
             )
         }
     }
 
+    private fun scheduleClearVerifiedNotice() {
+        viewModelScope.launch {
+            delay(1800L)
+            _arSolving.update { it.copy(lastVerifiedNotice = null) }
+        }
+    }
+
     fun nextStep(fromAutoVerify: Boolean = false) {
+        verifiedAdvanceJob?.cancel()
         val cur = _arSolving.value
         val nextIdx = cur.currentStepIndex + 1
         feedback.tickHaptic(preferences.value.hapticsEnabled)
@@ -765,8 +864,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
                 showOrientationAssistant = false,
-                orientationAssistantDismissedManually = false
+                orientationAssistantDismissedManually = false,
+                demoPaused = false,
+                lastVerifiedNotice = if (fromAutoVerify) "Move verified!" else null
             )
+        }
+        if (fromAutoVerify) {
+            scheduleClearVerifiedNotice()
         }
         if (!fromAutoVerify || preferences.value.voiceCoachingEnabled) {
             announceCurrentStep()
@@ -831,29 +935,83 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openOrientationAssistant() {
+        val cur = _arSolving.value
+        val targetOrient = if (cur.verification.activeOrientation.id != CubeOrientation.IDENTITY.id) {
+            CubeOrientation.IDENTITY
+        } else {
+            cur.verification.activeOrientation
+        }
+        val oriSnap = orientationMachine.start(
+            canonicalState = cur.currentCanonicalState,
+            current = cur.verification.activeOrientation,
+            target = targetOrient
+        )
         _arSolving.update {
             it.copy(
                 showOrientationAssistant = true,
                 orientationAssistantDismissedManually = false,
-                showObservedWrongCube = false
+                showObservedWrongCube = false,
+                orientationGuidance = oriSnap
             )
+        }
+        oriSnap.activeStep?.let { step ->
+            feedback.speakIfEnabled(step.shortTitle, preferences.value.voiceCoachingEnabled)
         }
     }
 
+    fun onOrientationDemoAnimationCompleted() {
+        val cur = _arSolving.value
+        if (!cur.showOrientationAssistant) return
+        val updated = orientationMachine.onDemoAnimationCompleted(cur.currentCanonicalState)
+        _arSolving.update { it.copy(orientationGuidance = updated) }
+    }
+
+    /**
+     * Manual confirmation inside the Step-by-Step Orientation Assistant.
+     * Advances strictly ONE 90° whole-cube rotation per tap (never silently skips multiple rotations),
+     * and returns to solving once `TARGET_ORIENTATION_REACHED`.
+     */
     fun confirmOrientationHeld() {
         val cur = _arSolving.value
-        moveVerifier.resetForStep(cur.verification.activeOrientation)
-        val snap = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
-        _arSolving.update {
-            it.copy(
-                verification = snap,
-                showOrientationAssistant = false,
-                orientationAssistantDismissedManually = true,
-                isPaused = false,
-                showObservedWrongCube = false
-            )
-        }
+        val afterStep = orientationMachine.confirmCurrentStepManually(cur.currentCanonicalState)
         feedback.tickHaptic(preferences.value.hapticsEnabled)
+
+        if (afterStep.state == OrientationGuidanceState.TARGET_ORIENTATION_REACHED) {
+            moveVerifier.resetForStep(afterStep.targetOrientation)
+            val snap = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
+            _arSolving.update {
+                it.copy(
+                    verification = snap,
+                    orientationGuidance = afterStep,
+                    showOrientationAssistant = false,
+                    orientationAssistantDismissedManually = true,
+                    isPaused = false,
+                    showObservedWrongCube = false,
+                    lastVerifiedNotice = "Cube positioned!"
+                )
+            }
+            scheduleClearVerifiedNotice()
+        } else {
+            val nextShow = orientationMachine.beginShowingNextStep(cur.currentCanonicalState)
+            _arSolving.update {
+                it.copy(orientationGuidance = nextShow)
+            }
+            nextShow.activeStep?.let { step ->
+                feedback.speakIfEnabled(step.shortTitle, preferences.value.voiceCoachingEnabled)
+            }
+        }
+    }
+
+    fun cycleAnimationSpeed() {
+        _arSolving.update { it.copy(animationSpeed = it.animationSpeed.next()) }
+    }
+
+    fun toggleDemoPaused() {
+        _arSolving.update { it.copy(demoPaused = !it.demoPaused) }
+    }
+
+    fun toggleDemoExpanded() {
+        _arSolving.update { it.copy(demoExpanded = !it.demoExpanded) }
     }
 
     fun recalibrateTracking() {
@@ -951,6 +1109,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteHistoryRecord(id: Long) {
         viewModelScope.launch { historyDb.deleteSolve(id) }
+    }
+
+    fun restoreDeletedHistoryRecord(record: SolveHistoryRecord) {
+        viewModelScope.launch {
+            historyDb.insertSolve(
+                canonicalFacelet = record.canonicalFacelet,
+                movesNotation = record.movesNotation,
+                moveCount = record.moveCount,
+                solveComputeMs = record.solveComputeMs,
+                userElapsedMs = record.userElapsedMs,
+                mode = record.mode,
+                optimality = record.optimality,
+                timestampMs = record.timestampMs
+            )
+        }
     }
 
     fun clearHistory() {

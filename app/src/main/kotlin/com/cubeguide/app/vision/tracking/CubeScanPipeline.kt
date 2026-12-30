@@ -156,7 +156,8 @@ data class ScanFrameFeedback(
     val newlyCapturedFaces: List<RegisteredFaceRecord> = emptyList(),
     val registeredFacesSnapshot: List<RegisteredFaceRecord> = emptyList(),
     val matchedExistingSlotId: Int? = null,
-    val rescanningSlotId: Int? = null
+    val rescanningSlotId: Int? = null,
+    val confidenceReport: RecognitionConfidenceReport? = null
 )
 
 sealed interface ManualCaptureDecision {
@@ -200,7 +201,8 @@ class CubeScanPipeline(
     private val autoHoldMs: Long = 460L,
     private val capturedBannerMs: Long = 650L,
     private val colorConfig: ColorCalibrationConfig = ColorCalibrationConfig(),
-    private val colorProfile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL
+    private val colorProfile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL,
+    private val confidenceThresholds: RecognitionConfidenceThresholds = RecognitionConfidenceThresholds()
 ) {
     private var currentTargetFace: Face = Face.F
     private var prevLabTiles: List<CieLab>? = null
@@ -224,7 +226,9 @@ class CubeScanPipeline(
         var anchorCenterLab: CieLab,
         var prevLabTiles: List<CieLab>,
         var stableSinceMs: Long,
-        var lastSeenMs: Long
+        var lastSeenMs: Long,
+        val stabilizer: TemporalColorStabilizer = TemporalColorStabilizer(maxFrames = 6),
+        var lastInterFrameDeltaE: Double = 0.0
     )
 
     private val pendingHolds = mutableListOf<PendingFaceHold>()
@@ -591,22 +595,38 @@ class CubeScanPipeline(
                 }
 
                 is FaceIdentityMatch.NewUniqueFace -> {
-                    val (holdProg, isSteady) = updatePendingHold(normCenter, eval.labTiles, isMovingFast, nowMs)
-                    if (holdProg >= 1f) {
+                    val topAngle = topEdgeAngleRad(drawCorners)
+                    val holdUpdate = updatePendingHold(normCenter, eval.labTiles, topAngle, isMovingFast, nowMs)
+                    val holdProg = holdUpdate.progress
+                    val isSteady = holdUpdate.isSteady
+                    val confReport = RecognitionConfidenceReport.compute(
+                        quad = cand.quad,
+                        grid = eval.grid,
+                        classifications = eval.classifications,
+                        centerGlareRatio = eval.glareRatios[4],
+                        centerSeparationDeltaE = idMatch.minDeltaEToExisting,
+                        topEdgeAngleJitterRad = holdUpdate.angularJitterRad,
+                        interFrameMaxDeltaE = holdUpdate.interFrameDeltaE,
+                        holdProgress = holdProg
+                    )
+                    val passesCalibratedConfidence = confReport.meetsAutoCapture(confidenceThresholds)
+
+                    if (holdProg >= 1f && passesCalibratedConfidence) {
+                        val stabilizedLabs = holdUpdate.stabilizedLabTiles
                         val rec = registry.registerFace(
                             slotId = idMatch.targetSlotId,
-                            labTiles = eval.labTiles,
+                            labTiles = stabilizedLabs,
                             provisionalColors = eval.provisionalColors,
                             glareRatios = eval.glareRatios,
                             sharpnessScore = eval.sharpness,
                             nowMs = nowMs,
-                            topEdgeAngleRad = topEdgeAngleRad(drawCorners)
+                            topEdgeAngleRad = topAngle
                         )
                         newlyCaptured.add(rec)
                         visibleRegisteredIds.add(rec.id to drawCorners)
                         lastOrderFreeCapturedAtMs = nowMs
                         lastOrderFreeCapturedColors = eval.provisionalColors
-                        lastOrderFreeCapturedLabs = eval.labTiles
+                        lastOrderFreeCapturedLabs = stabilizedLabs
                         pendingHolds.removeAll { CieLab.deltaE2000(it.anchorCenterLab, normCenter) < 12.0 }
                         overlays.add(
                             TrackedFaceOverlay(
@@ -883,38 +903,53 @@ class CubeScanPipeline(
         )
     }
 
+    private data class HoldUpdateResult(
+        val progress: Float,
+        val isSteady: Boolean,
+        val interFrameDeltaE: Double,
+        val angularJitterRad: Double,
+        val stabilizedLabTiles: List<CieLab>
+    )
+
     private fun updatePendingHold(
         normCenter: CieLab,
         rawTiles: List<CieLab>,
+        topEdgeAngleRad: Double,
         isMovingFast: Boolean,
         nowMs: Long
-    ): Pair<Float, Boolean> {
+    ): HoldUpdateResult {
         val existing = pendingHolds.firstOrNull { CieLab.deltaE2000(it.anchorCenterLab, normCenter) < 12.0 }
         if (existing == null) {
-            pendingHolds.add(
-                PendingFaceHold(
-                    anchorCenterLab = normCenter,
-                    prevLabTiles = rawTiles,
-                    stableSinceMs = 0L,
-                    lastSeenMs = nowMs
-                )
+            val hold = PendingFaceHold(
+                anchorCenterLab = normCenter,
+                prevLabTiles = rawTiles,
+                stableSinceMs = 0L,
+                lastSeenMs = nowMs
             )
-            return 0f to false
+            hold.stabilizer.addFrame(rawTiles, topEdgeAngleRad)
+            pendingHolds.add(hold)
+            return HoldUpdateResult(0f, false, 0.0, 0.0, rawTiles)
         }
 
-        // Compute best inter-frame drift across 0°/90°/180°/270° in case corner ordering flipped
+        // Find the best rotation alignment (0°/90°/180°/270°) so temporal median aligns tiles cleanly
         var bestWorstDrift = Double.POSITIVE_INFINITY
+        var bestRot = ROT90_INDEX_MAPS[0]
         for (rot in ROT90_INDEX_MAPS) {
             var worst = 0.0
             for (i in 0 until 9) {
                 val d = CieLab.deltaE2000(existing.prevLabTiles[rot[i]], rawTiles[i])
                 if (d > worst) worst = d
             }
-            if (worst < bestWorstDrift) bestWorstDrift = worst
+            if (worst < bestWorstDrift) {
+                bestWorstDrift = worst
+                bestRot = rot
+            }
         }
 
+        val alignedTiles = List(9) { i -> rawTiles[bestRot[i]] }
         existing.prevLabTiles = rawTiles
         existing.lastSeenMs = nowMs
+        existing.lastInterFrameDeltaE = bestWorstDrift
         existing.anchorCenterLab = CieLab(
             l = existing.anchorCenterLab.l * 0.7 + normCenter.l * 0.3,
             a = existing.anchorCenterLab.a * 0.7 + normCenter.a * 0.3,
@@ -923,13 +958,25 @@ class CubeScanPipeline(
 
         val steady = !isMovingFast && bestWorstDrift < MAX_INTERFRAME_DELTA_E
         if (steady) {
-            if (existing.stableSinceMs == 0L) existing.stableSinceMs = nowMs
+            if (existing.stableSinceMs == 0L) {
+                existing.stableSinceMs = nowMs
+                existing.stabilizer.clear()
+            }
+            existing.stabilizer.addFrame(alignedTiles, topEdgeAngleRad)
         } else {
             existing.stableSinceMs = 0L
+            existing.stabilizer.clear()
+            existing.stabilizer.addFrame(rawTiles, topEdgeAngleRad)
         }
         val elapsed = if (existing.stableSinceMs > 0L) (nowMs - existing.stableSinceMs) else 0L
         val prog = (elapsed.toFloat() / autoHoldMs.toFloat()).coerceIn(0f, 1f)
-        return prog to steady
+        return HoldUpdateResult(
+            progress = prog,
+            isSteady = steady,
+            interFrameDeltaE = bestWorstDrift,
+            angularJitterRad = existing.stabilizer.maxAngularJitterRad(),
+            stabilizedLabTiles = existing.stabilizer.stabilizedLabTiles(rawTiles)
+        )
     }
 
     private fun areGeometricallyCoherentCubeFaces(
@@ -1667,7 +1714,10 @@ class CubeScanPipeline(
         val maxChroma = labTiles.maxOfOrNull { it.chroma } ?: 0.0
         // Reject truly dark/black achromatic tiles while allowing rich saturated Blue/Red tiles under locked AE
         val hasDarkAchromaticTile = labTiles.any { it.l < MIN_TILE_L && it.chroma < 18.0 }
-        val lightingSpreadBad = hasSevereSameColorLightingMismatch(labTiles, provisionalColors)
+        val lightingSpreadBad = hasSevereSameColorLightingMismatch(
+            IlluminationCompensator.compensateFaceTiles(labTiles),
+            provisionalColors
+        )
 
         val qualityFailureReason = when {
             maxGlare > MAX_TILE_GLARE_RATIO -> "Glare on stickers — adjust the lighting or angle."
@@ -1861,6 +1911,7 @@ class CubeScanPipeline(
                     var glareCount = 0
 
                     var y = y0
+                    val isGlarePixel = BooleanArray(lVals.size)
                     while (y < y0 + sampleLen && count < lVals.size) {
                         var x = x0
                         while (x < x0 + sampleLen && count < lVals.size) {
@@ -1871,7 +1922,12 @@ class CubeScanPipeline(
                             lVals[count] = lab.l
                             aVals[count] = lab.a
                             bVals[count] = lab.b
-                            if (pr >= 251 && pg >= 251 && pb >= 251) glareCount++
+                            val pureBlowout = pr >= 249 && pg >= 249 && pb >= 249
+                            val channelClip = (pr >= 253 || pg >= 253 || pb >= 253) && lab.l >= 93.0 && lab.chroma < 14.0
+                            if (pureBlowout || channelClip) {
+                                isGlarePixel[count] = true
+                                glareCount++
+                            }
                             count++
                             x += stride
                         }
@@ -1888,9 +1944,18 @@ class CubeScanPipeline(
 
                     glareRatios[idx] = glareCount.toFloat() / count.toFloat()
 
-                    val order = (0 until count).sortedBy { lVals[it] }
-                    val lo = (count * 0.15).toInt().coerceIn(0, count - 1)
-                    val hi = (count * 0.80).toInt().coerceIn(lo + 1, count)
+                    // Exclude partial specular glare pixels before trimmed-median CIELAB estimation
+                    // whenever enough non-glare pixels remain (>= 35%), preserving true glossy sticker color!
+                    val cleanIndices = (0 until count).filter { !isGlarePixel[it] }
+                    val pool = if (cleanIndices.size >= (count * 0.35).toInt().coerceAtLeast(6)) {
+                        cleanIndices
+                    } else {
+                        (0 until count).toList()
+                    }
+                    val order = pool.sortedBy { lVals[it] }
+                    val pCount = order.size
+                    val lo = (pCount * 0.15).toInt().coerceIn(0, pCount - 1)
+                    val hi = (pCount * 0.80).toInt().coerceIn(lo + 1, pCount)
                     val n = hi - lo
 
                     val trimL = DoubleArray(n) { lVals[order[lo + it]] }.apply { sort() }
@@ -1902,13 +1967,13 @@ class CubeScanPipeline(
                     labTiles.add(medLab)
 
                     var sumSq = 0.0
-                    for (k in 0 until count) {
+                    for (k in pool) {
                         val dl = lVals[k] - medLab.l
                         val da = aVals[k] - medLab.a
                         val db = bVals[k] - medLab.b
                         sumSq += (dl * dl + da * da + db * db)
                     }
-                    coreStds[idx] = sqrt(sumSq / count)
+                    coreStds[idx] = sqrt(sumSq / pool.size.coerceAtLeast(1))
                 }
             }
 

@@ -4,6 +4,40 @@ import kotlin.math.PI
 import kotlin.math.abs
 
 /**
+ * Adjustable instructional animation playback speed (applies ONLY to 3D move demonstrations,
+ * never throttles camera preview frame rate).
+ */
+enum class AnimationSpeed(
+    val speedMultiplier: Float,
+    val label: String,
+    val shortBadge: String
+) {
+    NORMAL(1.0f, "Normal", "1.0×"),
+    SLOW(0.55f, "Slow", "0.55×"),
+    VERY_SLOW(0.33f, "Very Slow", "0.33×");
+
+    fun next(): AnimationSpeed = when (this) {
+        NORMAL -> SLOW
+        SLOW -> VERY_SLOW
+        VERY_SLOW -> NORMAL
+    }
+}
+
+/**
+ * Explicit textual direction indicator paired alongside every 3D/AR arrow so beginners never
+ * have to guess direction from arrow shape alone.
+ */
+enum class DirectionBadge(
+    val label: String,
+    val glyph: String
+) {
+    CLOCKWISE("CLOCKWISE", "↻"),
+    COUNTERCLOCKWISE("COUNTERCLOCKWISE", "↺"),
+    HALF_TURN("HALF-TURN", "180°"),
+    WHOLE_CUBE("ROTATE ENTIRE CUBE", "⟳")
+}
+
+/**
  * Distinct categories of physical guidance actions so a single-layer turn is NEVER
  * confused with rotating the entire cube in the user's hands.
  */
@@ -101,6 +135,28 @@ data class UnifiedMoveInstruction(
     val optimal3DPitchDeg: Float
 ) {
     /**
+     * Explicit action category badge clearly distinguishing turning ONE layer from rotating the ENTIRE cube.
+     */
+    val actionCategoryLabel: String
+        get() = when (kind) {
+            GuidanceActionKind.WHOLE_CUBE_ROTATION -> "ROTATE ENTIRE CUBE"
+            GuidanceActionKind.UNDO_CORRECTION -> "UNDO ONE FACE"
+            GuidanceActionKind.FACE_TURN -> "TURN ONE FACE"
+            GuidanceActionKind.COMPLETE -> "SOLVED"
+        }
+
+    /**
+     * Unambiguous textual direction badge paired with the visual arrow.
+     */
+    val directionBadge: DirectionBadge
+        get() = when {
+            kind == GuidanceActionKind.WHOLE_CUBE_ROTATION -> DirectionBadge.WHOLE_CUBE
+            isHalfTurn -> DirectionBadge.HALF_TURN
+            arrowKinematics?.isCounterClockwiseLookingAtFace == true -> DirectionBadge.COUNTERCLOCKWISE
+            else -> DirectionBadge.CLOCKWISE
+        }
+
+    /**
      * Exact human-readable orientation anchor using the user's ACTUAL scanned center colors
      * (works for standard Western AND nonstandard color arrangements alike).
      */
@@ -108,6 +164,9 @@ data class UnifiedMoveInstruction(
         get() = "Hold the cube with the ${expectedFrontColor.displayName.uppercase()} center facing you and the ${expectedTopColor.displayName.uppercase()} center on top."
 
     companion object {
+        /** Exact front-facing camera angles for target reference cubes (Front face square-on, Top clearly visible). */
+        const val FRONT_FACING_YAW_DEG = 0f
+        const val FRONT_FACING_PITCH_DEG = 18f
         /**
          * Builds the guaranteed-consistent guidance model for the active step.
          */
@@ -219,8 +278,8 @@ data class UnifiedMoveInstruction(
                 isHiddenBackFace = false,
                 arrowKinematics = null,
                 wholeCubeRotation = rotStep,
-                optimal3DYawDeg = -28f,
-                optimal3DPitchDeg = 24f
+                optimal3DYawDeg = FRONT_FACING_YAW_DEG,
+                optimal3DPitchDeg = FRONT_FACING_PITCH_DEG
             )
         }
 
@@ -261,12 +320,12 @@ data class UnifiedMoveInstruction(
          * so beginners immediately see both the Front reference face and the turning layer.
          */
         fun optimalCameraAnglesForFace(face: Face): Pair<Float, Float> = when (face) {
-            Face.R -> -38f to 22f   // Front + Right + Top clearly visible
-            Face.L -> 38f to 22f    // Front + Left + Top clearly visible
-            Face.U -> -28f to 36f   // Elevated view showcasing Top layer
-            Face.D -> -30f to -28f  // Upward tilt showcasing Bottom layer
-            Face.F -> -20f to 18f   // Near-straight view showcasing Front face
-            Face.B -> -148f to 22f  // Rotated around to reveal Back layer clearly
+            Face.R -> -28f to 18f   // Front-referenced view clearly showing Right + Front + Top
+            Face.L -> 28f to 18f    // Front-referenced view clearly showing Left + Front + Top
+            Face.U -> -14f to 30f   // Front-referenced elevated view showcasing Top layer
+            Face.D -> -16f to -24f  // Front-referenced upward tilt showcasing Bottom layer
+            Face.F -> 0f to 16f     // Direct front-facing view showcasing Front face
+            Face.B -> -152f to 18f  // Clean rear orbit revealing Back layer clearly
         }
 
         private fun buildBeginnerDetail(
@@ -286,8 +345,9 @@ data class UnifiedMoveInstruction(
         }
 
         /**
-         * Computes a clear whole-cube rotation demonstration (X, Y, or Z axis) to help the user
-         * bring their physical cube into `targetOrientation`.
+         * Computes ONLY the FIRST single 90° whole-cube rotation (X, Y, or Z axis) along the exact
+         * shortest path from `fromOrientation` to `toOrientation`. Never combines multiple rotations
+         * into a single 180° step.
          */
         internal fun computeWholeCubeRotationHint(
             fromOrientation: CubeOrientation,
@@ -295,85 +355,18 @@ data class UnifiedMoveInstruction(
             targetFrontColor: CubeColor,
             targetTopColor: CubeColor
         ): WholeCubeRotationStep {
-            val holdLine = "Hold the cube with the ${targetFrontColor.displayName.uppercase()} center facing you and the ${targetTopColor.displayName.uppercase()} center on top."
+            val holdLine = "Place the ${targetFrontColor.displayName.uppercase()} center facing you and the ${targetTopColor.displayName.uppercase()} center on top."
+            val firstTurn = CubeOrientation.shortestQuarterTurnPath(fromOrientation, toOrientation).firstOrNull()
+                ?: WholeCubeQuarterTurn.Y_LEFT
 
-            if (fromOrientation.id == toOrientation.id) {
-                // Default gentle Y-axis whole-cube demonstration when orientation is unknown/recalibrating
-                return WholeCubeRotationStep(
-                    axis = WholeCubeAxis.Y,
-                    quarterTurns = 1,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Rotate the entire cube into position",
-                    holdInstruction = holdLine
-                )
-            }
-
-            // Determine where the desired targetFront currently sits in `fromOrientation`'s view
-            val targetFrontCanonical = toOrientation.viewToCanonicalFace.getValue(Face.F)
-            val currentPosOfTargetFront = fromOrientation.canonicalToViewFace.getValue(targetFrontCanonical)
-
-            return when (currentPosOfTargetFront) {
-                Face.R -> WholeCubeRotationStep(
-                    axis = WholeCubeAxis.Y,
-                    quarterTurns = 1,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Rotate the entire cube left",
-                    holdInstruction = holdLine
-                )
-                Face.L -> WholeCubeRotationStep(
-                    axis = WholeCubeAxis.Y,
-                    quarterTurns = 3,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Rotate the entire cube right",
-                    holdInstruction = holdLine
-                )
-                Face.B -> WholeCubeRotationStep(
-                    axis = WholeCubeAxis.Y,
-                    quarterTurns = 2,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Turn the entire cube halfway around",
-                    holdInstruction = holdLine
-                )
-                Face.D -> WholeCubeRotationStep(
-                    axis = WholeCubeAxis.X,
-                    quarterTurns = 1,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Tilt the entire cube upward",
-                    holdInstruction = holdLine
-                )
-                Face.U -> WholeCubeRotationStep(
-                    axis = WholeCubeAxis.X,
-                    quarterTurns = 3,
-                    targetFrontColor = targetFrontColor,
-                    targetTopColor = targetTopColor,
-                    shortTitle = "Tilt the entire cube downward",
-                    holdInstruction = holdLine
-                )
-                Face.F -> {
-                    // Front is already facing user; check if Top needs a Z roll!
-                    val targetTopCanonical = toOrientation.viewToCanonicalFace.getValue(Face.U)
-                    val currentPosOfTargetTop = fromOrientation.canonicalToViewFace.getValue(targetTopCanonical)
-                    val (q, title) = when (currentPosOfTargetTop) {
-                        Face.L -> 1 to "Roll the entire cube clockwise"
-                        Face.R -> 3 to "Roll the entire cube counterclockwise"
-                        Face.D -> 2 to "Turn the entire cube upside down"
-                        else -> 1 to "Rotate the entire cube into position"
-                    }
-                    WholeCubeRotationStep(
-                        axis = WholeCubeAxis.Z,
-                        quarterTurns = q,
-                        targetFrontColor = targetFrontColor,
-                        targetTopColor = targetTopColor,
-                        shortTitle = title,
-                        holdInstruction = holdLine
-                    )
-                }
-            }
+            return WholeCubeRotationStep(
+                axis = firstTurn.axis,
+                quarterTurns = firstTurn.quarterTurns,
+                targetFrontColor = targetFrontColor,
+                targetTopColor = targetTopColor,
+                shortTitle = firstTurn.plainInstruction,
+                holdInstruction = holdLine
+            )
         }
     }
 }

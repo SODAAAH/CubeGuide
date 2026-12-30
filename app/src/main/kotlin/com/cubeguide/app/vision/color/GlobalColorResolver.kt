@@ -207,9 +207,13 @@ object GlobalColorResolver {
     fun clusterUnorderedFaces(faces: List<UnorderedFaceLab>): UnorderedClusterResult {
         require(faces.size == 6) { "All 6 unique faces are required for global clustering" }
 
-        val raw54 = Array(54) { idx ->
-            faces[idx / 9].labTiles[idx % 9]
+        val compensated54 = ArrayList<CieLab>(54)
+        for (f in 0 until 6) {
+            compensated54.addAll(
+                com.cubeguide.app.vision.tracking.IlluminationCompensator.compensateFaceTiles(faces[f].labTiles)
+            )
         }
+        val raw54 = Array(54) { idx -> compensated54[idx] }
 
         // Step 1: Illuminant white-point chroma adaptation anchored on brightest lowest-chroma center
         val whiteCandidateCenter = (0 until 6)
@@ -343,14 +347,15 @@ object GlobalColorResolver {
         profile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL,
         config: ColorCalibrationConfig = ColorCalibrationConfig()
     ): List<StickerColorClassification> {
+        val compensated = com.cubeguide.app.vision.tracking.IlluminationCompensator.compensateFaceTiles(labTiles)
         // Gentle per-face illuminant adaptation only when a genuine bright neutral (white) tile exists
-        val whiteCandidate = labTiles
+        val whiteCandidate = compensated
             .filter { it.l >= config.minWhiteLightness && it.chroma <= config.maxWhiteChroma + 6.0 }
             .minByOrNull { (100.0 - it.l) + it.chroma * 1.5 }
         val shiftA = if (whiteCandidate != null) (whiteCandidate.a * 0.45).coerceIn(-14.0, 14.0) else 0.0
         val shiftB = if (whiteCandidate != null) (whiteCandidate.b * 0.45).coerceIn(-14.0, 14.0) else 0.0
 
-        return labTiles.map { raw ->
+        return compensated.map { raw ->
             val lab = CieLab(raw.l, raw.a - shiftA, raw.b - shiftB)
 
             // 1. Reject dark / black achromatic pixels (screens, shadows, black desks)

@@ -4,8 +4,11 @@ import android.app.Application
 import com.cubeguide.app.data.SolveHistoryDatabase
 import com.cubeguide.app.data.UserPreferencesRepository
 import com.cubeguide.app.solver.CubeSolverRepository
+import com.cubeguide.app.system.DeviceCapabilityManager
 import com.cubeguide.app.system.FeedbackController
 import com.cubeguide.app.system.ThermalGovernor
+import com.cubeguide.app.vision.hybrid.LiteRtMobileNetV3FaceDetector
+import com.cubeguide.app.vision.hybrid.NeuralDetectorConfig
 import com.cubeguide.app.vision.tracking.OpenCvInitializer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +18,8 @@ import kotlinx.coroutines.launch
 class CubeGuideApplication : Application() {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    lateinit var deviceCapabilities: DeviceCapabilityManager
+        private set
     lateinit var solverRepository: CubeSolverRepository
         private set
     lateinit var historyDb: SolveHistoryDatabase
@@ -25,21 +30,53 @@ class CubeGuideApplication : Application() {
         private set
     lateinit var feedbackController: FeedbackController
         private set
+    lateinit var sharedNeuralDetector: LiteRtMobileNetV3FaceDetector
+        private set
 
     override fun onCreate() {
         super.onCreate()
+        deviceCapabilities = DeviceCapabilityManager(this)
         solverRepository = CubeSolverRepository()
         historyDb = SolveHistoryDatabase(this)
         preferencesRepository = UserPreferencesRepository(this)
         thermalGovernor = ThermalGovernor(this)
         feedbackController = FeedbackController(this)
 
-        // Warm up OpenCV, min2phase tables (~1.5 MB RAM, ~150 ms), and SQLite history off main thread
+        val startupProfile = deviceCapabilities.currentProfile
+        sharedNeuralDetector = LiteRtMobileNetV3FaceDetector(
+            context = this,
+            config = NeuralDetectorConfig(
+                inputSize = startupProfile.neuralInputSize,
+                numThreads = startupProfile.neuralThreads,
+                preferGpuDelegate = startupProfile.effectiveTier != com.cubeguide.app.system.PerformanceTier.LOW
+            )
+        )
+
+        // Warm up native solver tables (~1.5 MB RAM), SQLite history, and thermal state off main thread.
+        // On low-RAM devices (<2.6 GB or isLowRamDevice), defer OpenCV native loading until the camera opens.
         appScope.launch {
-            OpenCvInitializer.ensureInitialized()
+            if (!startupProfile.deferOpenCvWarmup) {
+                OpenCvInitializer.ensureInitialized()
+            }
             solverRepository.warmup()
             historyDb.loadAll()
-            thermalGovernor.refreshIfDue()
+            val thermal = thermalGovernor.refreshIfDue()
+            deviceCapabilities.updateThermalTier(thermal.tier)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::deviceCapabilities.isInitialized) {
+            deviceCapabilities.onMemoryTrim(level)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::deviceCapabilities.isInitialized) {
+            deviceCapabilities.onMemoryTrim(TRIM_MEMORY_COMPLETE)
         }
     }
 }

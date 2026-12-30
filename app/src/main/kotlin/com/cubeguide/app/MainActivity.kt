@@ -54,6 +54,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
     val preferences by vm.preferences.collectAsState()
     val history by vm.history.collectAsState()
     val thermalState by vm.thermalState.collectAsState()
+    val runtimeProfile by vm.runtimeProfile.collectAsState()
     val scannerState by vm.scanner.collectAsState()
     val verificationState by vm.verification.collectAsState()
     val solveConfigState by vm.solveConfig.collectAsState()
@@ -86,7 +87,9 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
         AppScreen.SCANNER -> ScannerScreen(
             state = scannerState,
             thermalState = thermalState,
+            runtimeProfile = runtimeProfile,
             showColorblindGlyphs = preferences.colorblindSymbols,
+            onCameraInspected = vm::onCameraHardwareInspected,
             onHardwareInfo = vm::onScannerHardwareInfo,
             onAeAwbLocked = vm::setScannerAeAwbLocked,
             onFrameFeedback = vm::onScanFrameFeedback,
@@ -120,6 +123,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             state = solveConfigState,
             preferences = preferences,
             thermalState = thermalState,
+            runtimeProfile = runtimeProfile,
             onBack = { vm.navigateTo(AppScreen.VERIFICATION) },
             onSelectMode = vm::selectSolveMode,
             onToggleAutoAdvance = vm::setAutoAdvance,
@@ -133,6 +137,8 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             colorProfile = verificationState.calibratedProfile,
             preferences = preferences,
             thermalState = thermalState,
+            runtimeProfile = runtimeProfile,
+            onCameraInspected = vm::onCameraHardwareInspected,
             onTrackedPose = vm::onArTrackedPose,
             onPrevious = vm::previousStep,
             onTogglePause = vm::toggleArPause,
@@ -143,6 +149,10 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             onReplanWrongMove = vm::replanFromObservedWrongMove,
             onOpenOrientationAssistant = vm::openOrientationAssistant,
             onConfirmOrientationHeld = vm::confirmOrientationHeld,
+            onOrientationDemoComplete = vm::onOrientationDemoAnimationCompleted,
+            onCycleAnimationSpeed = vm::cycleAnimationSpeed,
+            onToggleDemoPaused = vm::toggleDemoPaused,
+            onToggleDemoExpanded = vm::toggleDemoExpanded,
             onRecalibrate = vm::recalibrateTracking,
             onRescan = { vm.startNewScan() },
             onExit = { vm.navigateTo(AppScreen.HOME) }
@@ -158,13 +168,16 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
         AppScreen.HISTORY -> HistoryScreen(
             records = history,
             onBack = { vm.navigateTo(AppScreen.HOME) },
+            onStartScanning = { vm.startNewScan() },
             onDeleteRecord = vm::deleteHistoryRecord,
+            onRestoreRecord = vm::restoreDeletedHistoryRecord,
             onClearAll = vm::clearHistory
         )
 
         AppScreen.SETTINGS -> SettingsScreen(
             preferences = preferences,
             thermalState = thermalState,
+            runtimeProfile = runtimeProfile,
             onBack = { vm.navigateTo(AppScreen.HOME) },
             onSelectMode = vm::selectSolveMode,
             onSetHaptics = vm::setHaptics,

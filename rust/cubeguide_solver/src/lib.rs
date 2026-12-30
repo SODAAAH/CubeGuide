@@ -89,7 +89,10 @@ mod tests {
         latencies.sort_unstable();
         let p95 = latencies[94];
         let avg_len: f64 = lengths.iter().sum::<usize>() as f64 / lengths.len() as f64;
-        println!("FastPractical 100 random cubes: P95={}ms, avg_len={:.2} HTM", p95, avg_len);
+        println!(
+            "FastPractical 100 random cubes: P95={}ms, avg_len={:.2} HTM",
+            p95, avg_len
+        );
         assert!(avg_len <= 20.5);
     }
 
@@ -97,10 +100,9 @@ mod tests {
     fn test_fewest_moves_improves_and_labels_honestly() {
         init_tables();
         let solver = Min2PhaseSolver::new();
-        let cube = from_moves(
-            &"D2 L2 B2 U' R2 D B2 L2 U' F2 U L' B D' R' F U2 B2 L F'".to_string(),
-        )
-        .unwrap();
+        let cube =
+            from_moves(&"D2 L2 B2 U' R2 D B2 L2 U' F2 U L' B D' R' F U2 B2 L F'".to_string())
+                .unwrap();
 
         let progress_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_clone = Arc::clone(&progress_hits);
@@ -130,7 +132,10 @@ mod tests {
     #[test]
     fn test_invalid_states_strictly_rejected() {
         // 1. Bad length
-        assert_eq!(validate_facelet("UUUU").unwrap_err(), SolverError::InvalidLength);
+        assert_eq!(
+            validate_facelet("UUUU").unwrap_err(),
+            SolverError::InvalidLength
+        );
 
         // 2. Duplicate centers (U center replaced with R)
         let mut dup_center: Vec<char> = SOLVED_FACELET.chars().collect();
@@ -179,7 +184,14 @@ mod tests {
 
     #[test]
     fn test_inverse_and_half_turns() {
-        let seq = vec!["R".into(), "U'".into(), "F2".into(), "L".into(), "D2".into(), "B'".into()];
+        let seq = vec![
+            "R".into(),
+            "U'".into(),
+            "F2".into(),
+            "L".into(),
+            "D2".into(),
+            "B'".into(),
+        ];
         let inv = invert_moves(&seq);
         assert_eq!(inv, vec!["B", "D2", "L'", "F2", "U", "R'"]);
         let combined = format!("{} {}", seq.join(" "), inv.join(" "));

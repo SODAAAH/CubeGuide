@@ -27,10 +27,18 @@ class FeedbackController(context: Context) {
         if (!enabled) return
         val v = vibrator ?: return
         if (!v.hasVibrator()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
-        } else {
-            v.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+        try {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    v.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+                else -> {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(18L)
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -38,14 +46,30 @@ class FeedbackController(context: Context) {
         if (!enabled) return
         val v = vibrator ?: return
         if (!v.hasVibrator()) return
-        v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 22, 45, 36), intArrayOf(0, 140, 0, 210), -1))
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 22, 45, 36), intArrayOf(0, 140, 0, 210), -1))
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(longArrayOf(0, 22, 45, 36), -1)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun warningDoubleHaptic(enabled: Boolean) {
         if (!enabled) return
         val v = vibrator ?: return
         if (!v.hasVibrator()) return
-        v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 35, 65, 35), intArrayOf(0, 180, 0, 180), -1))
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 35, 65, 35), intArrayOf(0, 180, 0, 180), -1))
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(longArrayOf(0, 35, 65, 35), -1)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun speakIfEnabled(text: String, enabled: Boolean) {

@@ -620,4 +620,17 @@ class OrderIndependentScannerTest {
         assertTrue("Reconstructed cube must be mathematically valid", reconstructed!!.isValid)
         assertEquivalentAndSolvable("Scenario 15 (full-frame 6/6)", scrambled, moves, reconstructed.cubeState)
     }
+
+    @Test
+    fun analyzerAndTrackerClosingAndRepeatedReleaseAreIdempotentAndCrashFree() {
+        val analyzer = com.cubeguide.app.vision.tracking.CubeFaceAnalyzer(autoHoldMs = 260L, orderIndependentMode = true)
+        analyzer.markClosing()
+        analyzer.release()
+        analyzer.release() // second release must remain a safe no-op
+
+        val tracker = com.cubeguide.app.vision.tracking.ArCubeTracker()
+        tracker.markClosing()
+        tracker.release()
+        tracker.release() // must never touch or throw on lazy native Mats
+    }
 }

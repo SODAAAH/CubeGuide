@@ -1,7 +1,10 @@
 package com.cubeguide.app.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,11 +78,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.model.CubeColor
+import com.cubeguide.app.system.AdaptiveRuntimeProfile
 import com.cubeguide.app.system.ThermalStateSnapshot
 import com.cubeguide.app.system.ThermalTier
 import com.cubeguide.app.ui.ScannerUiState
 import com.cubeguide.app.ui.theme.CubeGuideColors
 import com.cubeguide.app.vision.camera.Camera2InteropHelper
+import com.cubeguide.app.vision.camera.CameraHardwareProfile
 import com.cubeguide.app.vision.tracking.CubeFaceAnalyzer
 import com.cubeguide.app.vision.tracking.CubeScanPipeline
 import com.cubeguide.app.vision.tracking.FaceOverlayStatus
@@ -98,7 +103,9 @@ import kotlin.math.hypot
 fun ScannerScreen(
     state: ScannerUiState,
     thermalState: ThermalStateSnapshot,
+    runtimeProfile: AdaptiveRuntimeProfile,
     showColorblindGlyphs: Boolean,
+    onCameraInspected: (CameraHardwareProfile) -> Unit,
     onHardwareInfo: (String) -> Unit,
     onAeAwbLocked: (Boolean) -> Unit,
     onFrameFeedback: (ScanFrameFeedback, List<ObservedFaceAdjacency>) -> Unit,
@@ -120,33 +127,52 @@ fun ScannerScreen(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionRequestedOnce by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission = granted
-    }
-
-    LaunchedEffect(Unit) {
-        if (!hasPermission) {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
-        }
+        permissionRequestedOnce = true
     }
 
     if (!hasPermission) {
         CameraPermissionGate(
+            permissionPreviouslyDenied = permissionRequestedOnce,
             onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+            onOpenAppSettings = {
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null)
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                } catch (_: Throwable) {
+                }
+            },
             onManualFallback = onOpenManualSetup,
             onClose = onClose
         )
         return
     }
 
-    val analyzer = remember { CubeFaceAnalyzer(autoHoldMs = 440L, orderIndependentMode = true) }
+    val sharedNeural = remember(context) {
+        (context.applicationContext as? com.cubeguide.app.CubeGuideApplication)?.sharedNeuralDetector
+    }
+    val analyzer = remember(sharedNeural) {
+        CubeFaceAnalyzer(
+            autoHoldMs = 440L,
+            orderIndependentMode = true,
+            neuralDetector = sharedNeural
+        )
+    }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var boundImageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
+    var isDisposed by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
     val latestThermal by rememberUpdatedState(thermalState)
+    val latestProfile by rememberUpdatedState(runtimeProfile)
     val latestReconstructing by rememberUpdatedState(state.isReconstructing)
 
     // Restore previously captured faces when returning from VerificationScreen for single-face rescan
@@ -187,11 +213,21 @@ fun ScannerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed = true
+            analyzer.markClosing()
+            try {
+                boundImageAnalysis?.clearAnalyzer()
+            } catch (_: Throwable) {
+            }
             try {
                 boundCamera?.cameraControl?.enableTorch(false)
             } catch (_: Throwable) {
             }
-            analyzer.release()
+            try {
+                analysisExecutor.execute { analyzer.release() }
+            } catch (_: Throwable) {
+                analyzer.release()
+            }
             analysisExecutor.shutdown()
         }
     }
@@ -215,10 +251,19 @@ fun ScannerScreen(
                 }
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
+                    if (isDisposed) return@addListener
                     try {
                         val provider = cameraProviderFuture.get()
+                        val targetW = latestProfile.scannerAnalysisWidth
+                        val targetH = latestProfile.scannerAnalysisHeight
+                        val useWideAspect = targetW * 9 == targetH * 16
+                        val aspectStrategy = if (useWideAspect) {
+                            AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                        } else {
+                            AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                        }
                         val aspectSelector = ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .setAspectRatioStrategy(aspectStrategy)
                             .build()
                         val preview = Preview.Builder()
                             .setResolutionSelector(aspectSelector)
@@ -226,10 +271,10 @@ fun ScannerScreen(
                             .also { it.surfaceProvider = previewView.surfaceProvider }
 
                         val analysisSelector = ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .setAspectRatioStrategy(aspectStrategy)
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(960, 540),
+                                    Size(targetW, targetH),
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                                 )
                             )
@@ -239,29 +284,40 @@ fun ScannerScreen(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                             .build()
+                        boundImageAnalysis = imageAnalysis
 
                         imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             try {
-                                if (latestReconstructing) return@setAnalyzer
+                                if (isDisposed || latestReconstructing) return@setAnalyzer
+                                val prof = latestProfile
                                 val tier = latestThermal.tier
-                                val interval = tier.cvIntervalMs.coerceAtLeast(45L)
-                                val maxCandidates = when (tier) {
-                                    ThermalTier.COOL -> 6
-                                    ThermalTier.WARM -> 5
-                                    ThermalTier.HOT -> 4
-                                    ThermalTier.CRITICAL -> 3
-                                }
+                                val interval = maxOf(prof.scannerMinIntervalMs, tier.cvIntervalMs)
+                                val maxCandidates = minOf(
+                                    prof.scannerMaxCandidates,
+                                    when (tier) {
+                                        ThermalTier.COOL -> 6
+                                        ThermalTier.WARM -> 5
+                                        ThermalTier.HOT -> 4
+                                        ThermalTier.CRITICAL -> 3
+                                    }
+                                )
                                 val fb = analyzer.analyzeFrame(
                                     image = imageProxy,
                                     minIntervalMs = interval,
-                                    maxCandidates = maxCandidates
+                                    maxCandidates = maxCandidates,
+                                    enableMultiScaleHalfPass = prof.enableMultiScaleHalfPass,
+                                    runtimeProfile = prof
                                 )
-                                if (fb != null) {
+                                if (fb != null && !isDisposed) {
                                     val adj = analyzer.observedAdjacencies()
                                     ContextCompat.getMainExecutor(ctx).execute {
-                                        onFrameFeedback(fb, adj)
+                                        if (!isDisposed) {
+                                            onFrameFeedback(fb, adj)
+                                        }
                                     }
                                 }
+                            } catch (t: Throwable) {
+                                android.util.Log.w("CubeGuideScan", "Frame analysis interrupted", t)
                             } finally {
                                 imageProxy.close()
                             }
@@ -279,7 +335,8 @@ fun ScannerScreen(
                         } catch (_: Throwable) {
                         }
                         boundCamera = camera
-                        val hw = Camera2InteropHelper.inspectCamera(camera, 960, 540)
+                        val hw = Camera2InteropHelper.inspectCamera(camera, targetW, targetH)
+                        onCameraInspected(hw)
                         onHardwareInfo(hw.hardwareLevelName)
                     } catch (t: Throwable) {
                         cameraError = t.message ?: "Unable to open rear camera"
@@ -859,7 +916,9 @@ private fun LiveMiniGrid3x3(
 
 @Composable
 private fun CameraPermissionGate(
+    permissionPreviouslyDenied: Boolean,
     onRequestPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onManualFallback: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -873,54 +932,90 @@ private fun CameraPermissionGate(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(
-            imageVector = Icons.Outlined.CameraAlt,
-            contentDescription = null,
-            tint = CubeGuideColors.AccentCyan,
-            modifier = Modifier.size(48.dp)
-        )
-        Spacer(Modifier.height(16.dp))
-        Text(
-            text = "Camera Access Needed",
-            style = MaterialTheme.typography.headlineMedium,
-            color = CubeGuideColors.TextPrimary
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "CubeGuide scans your Rubik's Cube and renders live AR arrows completely offline on your device. No camera frames ever leave your phone.",
-            style = MaterialTheme.typography.bodyLarge,
-            color = CubeGuideColors.TextSecondary,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(24.dp))
-        Button(
-            onClick = onRequestPermission,
-            shape = RoundedCornerShape(28.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = CubeGuideColors.AccentCyan,
-                contentColor = CubeGuideColors.AccentCyanInk
-            ),
-            modifier = Modifier.fillMaxWidth().height(56.dp)
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = CubeGuideColors.Surface1,
+            border = BorderStroke(1.2.dp, CubeGuideColors.AccentCyan.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Allow Camera")
-        }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = onManualFallback,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
-            modifier = Modifier.fillMaxWidth().height(48.dp)
-        ) {
-            Text("Enter Cube Manually", color = CubeGuideColors.TextPrimary)
-        }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(
-            onClick = onClose,
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
-            modifier = Modifier.fillMaxWidth().height(44.dp)
-        ) {
-            Text("Back", color = CubeGuideColors.TextSecondary)
+            Column(
+                modifier = Modifier.padding(horizontal = 22.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(CubeGuideColors.AccentCyan.copy(alpha = 0.16f))
+                        .border(1.5.dp, CubeGuideColors.AccentCyan, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CameraAlt,
+                        contentDescription = null,
+                        tint = CubeGuideColors.AccentCyan,
+                        modifier = Modifier.size(36.dp)
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    text = "Camera Access Needed",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = CubeGuideColors.TextPrimary,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "CubeGuide scans your Rubik's Cube and draws live solving arrows completely offline on your phone. No photos or videos ever leave your device.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = CubeGuideColors.TextPrimary.copy(alpha = 0.86f),
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(24.dp))
+                Button(
+                    onClick = onRequestPermission,
+                    shape = RoundedCornerShape(28.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CubeGuideColors.AccentCyan,
+                        contentColor = CubeGuideColors.AccentCyanInk
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(56.dp)
+                ) {
+                    Text(
+                        text = "Allow Camera",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+                if (permissionPreviouslyDenied) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onOpenAppSettings,
+                        shape = RoundedCornerShape(28.dp),
+                        border = BorderStroke(1.2.dp, CubeGuideColors.AccentCyan),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text("Open App Settings", color = CubeGuideColors.AccentCyan)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onManualFallback,
+                    shape = RoundedCornerShape(28.dp),
+                    border = BorderStroke(1.2.dp, CubeGuideColors.BorderInteractive),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text("Enter Cube Manually", color = CubeGuideColors.TextPrimary)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onClose,
+                    shape = RoundedCornerShape(28.dp),
+                    border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                ) {
+                    Text("Back", color = CubeGuideColors.TextSecondary)
+                }
+            }
         }
     }
 }

@@ -4,16 +4,19 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
-import android.opengl.GLES30
+import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
+import android.util.Log
+import com.cubeguide.app.model.AnimationSpeed
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.Face
 import com.cubeguide.app.model.UnifiedMoveInstruction
 import com.cubeguide.app.model.WholeCubeRotationStep
+import com.cubeguide.app.system.GraphicsPath
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -82,17 +85,28 @@ data class CubeCameraFraming(
 }
 
 /**
- * Native OpenGL ES 3.0 renderer for CubeGuide's interactive 3D Rubik's Cube.
- * Designed specifically for Adreno 710 (POCO X6 5G): lightweight (<8 MB GPU footprint),
- * 60/120 fps capable, Blinn-Phong + cyan Fresnel rim lighting, exact 3D raycast sticker picking,
- * pulsing amber low-confidence rings, animated layer turn preview, and WCAG colorblind glyphs.
+ * Dual-path native OpenGL ES 2.0 (baseline) & OpenGL ES 3.0+ (enhanced) renderer for CubeGuide's
+ * interactive 3D Rubik's Cube.
+ *
+ * - BASELINE_GLES2: GLSL ES 1.00, single-directional diffuse+ambient lighting, 64px glyph atlas,
+ *   18-segment simplified arrows, single-pass arrow draw, zero per-frame allocations.
+ * - ENHANCED_GLES3: GLSL ES 3.00, Blinn-Phong + Fresnel rim lighting, pulsing highlights,
+ *   128px glyph atlas, 36-segment contrast-outlined glowing curved arrows, 60/120 Hz capable.
+ * - Automatically falls back to BASELINE_GLES2 shaders if an OEM GLES3 driver fails compilation.
  */
 class Cube3DRenderer(
     private val backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f), // #0A0D12
     private val ambientAutoSpin: Boolean = false,
     private val emeraldCelebrationHalo: Boolean = false,
-    private val targetViewportFill: Float = 0.56f
+    private val targetViewportFill: Float = 0.56f,
+    private val requestedGraphicsPath: GraphicsPath = GraphicsPath.ENHANCED_GLES3,
+    private val useCompactGlyphAtlas: Boolean = requestedGraphicsPath == GraphicsPath.BASELINE_GLES2,
+    @Volatile var targetFps: Int = 0,
+    private val onGpuInfoDetected: ((String?, String?) -> Unit)? = null
 ) : GLSurfaceView.Renderer {
+
+    @Volatile var activeGraphicsPath: GraphicsPath = requestedGraphicsPath
+        private set
 
     @Volatile var cubeState: CubeState = CubeState.SOLVED
     @Volatile var lowConfidenceIndices: Set<Int> = emptySet()
@@ -104,8 +118,11 @@ class Cube3DRenderer(
     @Volatile var highlightFrontAndTopCenters: Boolean = false
     @Volatile var isCorrectionMove: Boolean = false
     @Volatile var slowMotion: Boolean = false
+    @Volatile var animationSpeed: AnimationSpeed = AnimationSpeed.NORMAL
+    @Volatile var oneShotDemo: Boolean = true
     @Volatile var animationPaused: Boolean = false
     @Volatile var reduceMotion: Boolean = false
+    @Volatile var onDemoAnimationComplete: (() -> Unit)? = null
 
     // Camera orbit angles (degrees)
     @Volatile var yawDeg: Float = -34f
@@ -113,6 +130,8 @@ class Cube3DRenderer(
     @Volatile private var targetYawDeg: Float? = null
     @Volatile private var targetPitchDeg: Float? = null
     @Volatile private var animPhaseSec: Float = 0f
+    @Volatile private var lastAnimKey: Any? = null
+    @Volatile private var completionNotified: Boolean = false
 
     private var viewportWidth = 1
     private var viewportHeight = 1
@@ -125,6 +144,7 @@ class Cube3DRenderer(
     private val scratchMatrix = FloatArray(16)
     private val moveRotMatrix = FloatArray(16)
     private val cubieModelMatrix = FloatArray(16)
+    private val stickerMatrix = FloatArray(16)
 
     private var shaderProgram = 0
     private var uMvpLoc = 0
@@ -152,10 +172,16 @@ class Cube3DRenderer(
     private var uArrowIsOutlineLoc = 0
     private var quarterArrowBuf: FloatBuffer? = null
     private var quarterArrowCount = 0
+    private var quarterOutlineBuf: FloatBuffer? = null
+    private var quarterOutlineCount = 0
     private var halfArrowBuf: FloatBuffer? = null
     private var halfArrowCount = 0
+    private var halfOutlineBuf: FloatBuffer? = null
+    private var halfOutlineCount = 0
     private var wholeCubeArrowBuf: FloatBuffer? = null
     private var wholeCubeArrowCount = 0
+    private var wholeCubeOutlineBuf: FloatBuffer? = null
+    private var wholeCubeOutlineCount = 0
     private val arrowTransform = FloatArray(16)
     private val arrowOutlineMat = FloatArray(16)
     private val wholeCubeModelMat = FloatArray(16)
@@ -177,6 +203,7 @@ class Cube3DRenderer(
 
     fun replayAnimation() {
         animPhaseSec = 0f
+        completionNotified = false
     }
 
     /**
@@ -287,63 +314,137 @@ class Cube3DRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES30.glClearColor(backgroundColor[0], backgroundColor[1], backgroundColor[2], backgroundColor[3])
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glEnable(GLES30.GL_CULL_FACE)
-        GLES30.glCullFace(GLES30.GL_BACK)
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glClearColor(backgroundColor[0], backgroundColor[1], backgroundColor[2], backgroundColor[3])
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
+        GLES20.glCullFace(GLES20.GL_BACK)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-        shaderProgram = compileProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        uMvpLoc = GLES30.glGetUniformLocation(shaderProgram, "uMVP")
-        uModelLoc = GLES30.glGetUniformLocation(shaderProgram, "uModel")
-        uColorLoc = GLES30.glGetUniformLocation(shaderProgram, "uBaseColor")
-        uRimColorLoc = GLES30.glGetUniformLocation(shaderProgram, "uRimColor")
-        uCameraPosLoc = GLES30.glGetUniformLocation(shaderProgram, "uCameraPos")
-        uHighlightModeLoc = GLES30.glGetUniformLocation(shaderProgram, "uHighlightMode")
-        uTimeLoc = GLES30.glGetUniformLocation(shaderProgram, "uTime")
-        uUseGlyphLoc = GLES30.glGetUniformLocation(shaderProgram, "uUseGlyph")
-        uGlyphIndexLoc = GLES30.glGetUniformLocation(shaderProgram, "uGlyphIndex")
-        uGlyphDarkLoc = GLES30.glGetUniformLocation(shaderProgram, "uGlyphDark")
-        uGlyphTexLoc = GLES30.glGetUniformLocation(shaderProgram, "uGlyphAtlas")
+        if (gl != null && onGpuInfoDetected != null) {
+            try {
+                val rendererStr = gl.glGetString(GL10.GL_RENDERER)
+                val extStr = gl.glGetString(GL10.GL_EXTENSIONS)
+                onGpuInfoDetected.invoke(rendererStr, extStr)
+            } catch (_: Throwable) {
+            }
+        }
+
+        val cubeAttribs = listOf(0 to "aPos", 1 to "aNormal", 2 to "aUv")
+        var useEnhanced = requestedGraphicsPath == GraphicsPath.ENHANCED_GLES3
+        var prog = if (useEnhanced) {
+            compileProgram(VERTEX_SHADER_GLES3, FRAGMENT_SHADER_GLES3, cubeAttribs)
+        } else {
+            0
+        }
+        if (prog == 0) {
+            useEnhanced = false
+            prog = compileProgram(VERTEX_SHADER_GLES2, FRAGMENT_SHADER_GLES2, cubeAttribs)
+        }
+        activeGraphicsPath = if (useEnhanced) GraphicsPath.ENHANCED_GLES3 else GraphicsPath.BASELINE_GLES2
+        shaderProgram = prog
+
+        uMvpLoc = GLES20.glGetUniformLocation(shaderProgram, "uMVP")
+        uModelLoc = GLES20.glGetUniformLocation(shaderProgram, "uModel")
+        uColorLoc = GLES20.glGetUniformLocation(shaderProgram, "uBaseColor")
+        uRimColorLoc = GLES20.glGetUniformLocation(shaderProgram, "uRimColor")
+        uCameraPosLoc = GLES20.glGetUniformLocation(shaderProgram, "uCameraPos")
+        uHighlightModeLoc = GLES20.glGetUniformLocation(shaderProgram, "uHighlightMode")
+        uTimeLoc = GLES20.glGetUniformLocation(shaderProgram, "uTime")
+        uUseGlyphLoc = GLES20.glGetUniformLocation(shaderProgram, "uUseGlyph")
+        uGlyphIndexLoc = GLES20.glGetUniformLocation(shaderProgram, "uGlyphIndex")
+        uGlyphDarkLoc = GLES20.glGetUniformLocation(shaderProgram, "uGlyphDark")
+        uGlyphTexLoc = GLES20.glGetUniformLocation(shaderProgram, "uGlyphAtlas")
 
         boxVertexBuffer = buildUnitBoxBuffer(0.475f)
         quadVertexBuffer = buildStickerQuadBuffer(0.405f)
-        glyphTextureId = buildColorblindGlyphAtlasTexture()
+        glyphTextureId = buildColorblindGlyphAtlasTexture(compact = useCompactGlyphAtlas || !useEnhanced)
 
-        arrowProgram = compileProgram(CurvedArrowOverlayRenderer.ARROW_VS, CurvedArrowOverlayRenderer.ARROW_FS)
-        uArrowMvpLoc = GLES30.glGetUniformLocation(arrowProgram, "uMVP")
-        uArrowColorLoc = GLES30.glGetUniformLocation(arrowProgram, "uColor")
-        uArrowOpacityLoc = GLES30.glGetUniformLocation(arrowProgram, "uOpacity")
-        uArrowSweepLoc = GLES30.glGetUniformLocation(arrowProgram, "uSweepPhase")
-        uArrowIsOutlineLoc = GLES30.glGetUniformLocation(arrowProgram, "uIsOutline")
+        val arrowAttribs = listOf(0 to "aPos", 1 to "aUv")
+        arrowProgram = if (useEnhanced) {
+            val p3 = compileProgram(
+                CurvedArrowOverlayRenderer.ARROW_VS_GLES3,
+                CurvedArrowOverlayRenderer.ARROW_FS_GLES3,
+                arrowAttribs
+            )
+            if (p3 != 0) p3 else compileProgram(
+                CurvedArrowOverlayRenderer.ARROW_VS_GLES2,
+                CurvedArrowOverlayRenderer.ARROW_FS_GLES2,
+                arrowAttribs
+            )
+        } else {
+            compileProgram(
+                CurvedArrowOverlayRenderer.ARROW_VS_GLES2,
+                CurvedArrowOverlayRenderer.ARROW_FS_GLES2,
+                arrowAttribs
+            )
+        }
+        uArrowMvpLoc = GLES20.glGetUniformLocation(arrowProgram, "uMVP")
+        uArrowColorLoc = GLES20.glGetUniformLocation(arrowProgram, "uColor")
+        uArrowOpacityLoc = GLES20.glGetUniformLocation(arrowProgram, "uOpacity")
+        uArrowSweepLoc = GLES20.glGetUniformLocation(arrowProgram, "uSweepPhase")
+        uArrowIsOutlineLoc = GLES20.glGetUniformLocation(arrowProgram, "uIsOutline")
 
+        val segs = if (useEnhanced) 32 else 18
         val (qBuf, qCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 1.92f,
-            ribbonHalfWidth = 0.25f,
-            sweepDeg = 132f,
-            doubleHead = false
+            radius = 2.24f,
+            ribbonHalfWidth = 0.27f,
+            sweepDeg = 138f,
+            doubleHead = false,
+            segments = segs
         )
         quarterArrowBuf = qBuf
         quarterArrowCount = qCnt
+        val (qOutBuf, qOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 2.24f,
+            ribbonHalfWidth = 0.27f,
+            sweepDeg = 138f,
+            doubleHead = false,
+            segments = segs,
+            outlineExpand = 0.095f
+        )
+        quarterOutlineBuf = qOutBuf
+        quarterOutlineCount = qOutCnt
 
         val (hBuf, hCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 1.96f,
-            ribbonHalfWidth = 0.26f,
-            sweepDeg = 195f,
-            doubleHead = true
+            radius = 2.26f,
+            ribbonHalfWidth = 0.27f,
+            sweepDeg = 202f,
+            doubleHead = true,
+            segments = segs
         )
         halfArrowBuf = hBuf
         halfArrowCount = hCnt
+        val (hOutBuf, hOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 2.26f,
+            ribbonHalfWidth = 0.27f,
+            sweepDeg = 202f,
+            doubleHead = true,
+            segments = segs,
+            outlineExpand = 0.095f
+        )
+        halfOutlineBuf = hOutBuf
+        halfOutlineCount = hOutCnt
 
         val (wBuf, wCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.26f,
-            ribbonHalfWidth = 0.28f,
+            radius = 2.62f,
+            ribbonHalfWidth = 0.30f,
             sweepDeg = 165f,
-            doubleHead = false
+            doubleHead = false,
+            segments = segs
         )
         wholeCubeArrowBuf = wBuf
         wholeCubeArrowCount = wCnt
+        val (wOutBuf, wOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
+            radius = 2.62f,
+            ribbonHalfWidth = 0.30f,
+            sweepDeg = 165f,
+            doubleHead = false,
+            segments = segs,
+            outlineExpand = 0.105f
+        )
+        wholeCubeOutlineBuf = wOutBuf
+        wholeCubeOutlineCount = wOutCnt
 
         startTimeNs = System.nanoTime()
         lastFrameNs = startTimeNs
@@ -352,7 +453,7 @@ class Cube3DRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         viewportWidth = max(1, width)
         viewportHeight = max(1, height)
-        GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
         val framing = CubeCameraFraming.compute(
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
@@ -395,45 +496,79 @@ class Cube3DRenderer(
             yawDeg = (yawDeg + dt * 16f) % 360f
         }
 
-        GLES30.glClearColor(backgroundColor[0], backgroundColor[1], backgroundColor[2], backgroundColor[3])
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        GLES20.glClearColor(backgroundColor[0], backgroundColor[1], backgroundColor[2], backgroundColor[3])
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
-        GLES30.glUseProgram(shaderProgram)
-        GLES30.glUniform1f(uTimeLoc, elapsedSec)
-        GLES30.glUniform3f(uCameraPosLoc, 0f, 0f, cameraDistance)
-        if (emeraldCelebrationHalo) {
-            GLES30.glUniform3f(uRimColorLoc, 0.133f, 0.773f, 0.369f) // #22C55E
-        } else {
-            GLES30.glUniform3f(uRimColorLoc, 0.220f, 0.741f, 0.973f) // #38BDF8
+        if (shaderProgram == 0) return
+        GLES20.glUseProgram(shaderProgram)
+        if (uTimeLoc >= 0) GLES20.glUniform1f(uTimeLoc, elapsedSec)
+        if (uCameraPosLoc >= 0) GLES20.glUniform3f(uCameraPosLoc, 0f, 0f, cameraDistance)
+        if (uRimColorLoc >= 0) {
+            if (emeraldCelebrationHalo) {
+                GLES20.glUniform3f(uRimColorLoc, 0.133f, 0.773f, 0.369f) // #22C55E
+            } else {
+                GLES20.glUniform3f(uRimColorLoc, 0.220f, 0.741f, 0.973f) // #38BDF8
+            }
         }
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glyphTextureId)
-        GLES30.glUniform1i(uGlyphTexLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glyphTextureId)
+        if (uGlyphTexLoc >= 0) GLES20.glUniform1i(uGlyphTexLoc, 0)
 
         // Base cube orientation matrix
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.rotateM(modelMatrix, 0, pitchDeg, 1f, 0f, 0f)
         Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
 
-        // Advance smooth move/whole-cube animation phase (supports Pause, Replay, and 0.45x Slow-Mo!)
+        // Advance single-move / single-rotation demonstration animation:
+        // Plays EXACTLY ONE turn from 0% -> 100% and STOPS at the expected resulting state
+        // (Replay resets cleanly to 0% without advancing the solver).
         val move = animatedMove
         val wholeRot = animatedWholeCubeRotation
-        val baseCycleSec = when {
-            wholeRot != null -> 2.1f
-            move?.isHalfTurn == true -> 1.85f
-            else -> 1.55f
+        val currentAnimKey: Any? = wholeRot ?: move
+        if (currentAnimKey != lastAnimKey) {
+            lastAnimKey = currentAnimKey
+            animPhaseSec = 0f
+            completionNotified = false
         }
-        val cycleSec = if (slowMotion) baseCycleSec * 2.1f else baseCycleSec
-        if (!animationPaused && !reduceMotion && (move != null || wholeRot != null)) {
-            animPhaseSec = (animPhaseSec + dt) % cycleSec
+
+        val resolvedSpeed = if (animationSpeed == AnimationSpeed.NORMAL && slowMotion) {
+            AnimationSpeed.SLOW
+        } else {
+            animationSpeed
         }
-        val cycle = (animPhaseSec / cycleSec).coerceIn(0f, 1f)
-        val easedT = when {
-            reduceMotion -> 0f
-            cycle < 0.16f -> 0f
-            cycle < 0.74f -> smoothStep((cycle - 0.16f) / 0.58f)
-            else -> 1f
+        val baseDurationSec = when {
+            wholeRot != null -> 1.80f
+            move?.isHalfTurn == true -> 1.75f
+            else -> 1.45f
+        }
+        val durationSec = computeOneShotDurationSec(baseDurationSec, resolvedSpeed)
+
+        val easedT: Float
+        if (move == null && wholeRot == null) {
+            easedT = 0f
+        } else if (oneShotDemo) {
+            if (!animationPaused && !reduceMotion) {
+                animPhaseSec = (animPhaseSec + dt).coerceAtMost(durationSec + 0.5f)
+            }
+            val eval = evaluateOneShotPhase(animPhaseSec, durationSec, reduceMotion)
+            easedT = eval.easedProgress
+            if (eval.isComplete && !completionNotified) {
+                completionNotified = true
+                onDemoAnimationComplete?.invoke()
+            }
+        } else {
+            if (!animationPaused && !reduceMotion) {
+                animPhaseSec = (animPhaseSec + dt) % durationSec
+            }
+            easedT = evaluateOneShotPhase(animPhaseSec, durationSec, reduceMotion).easedProgress
+        }
+
+        val arrowSweepPhase = if (animationPaused || reduceMotion) {
+            0.55f
+        } else {
+            val pulsePeriod = if (resolvedSpeed == AnimationSpeed.VERY_SLOW) 2.2f else 1.45f
+            ((elapsedSec % pulsePeriod) / pulsePeriod)
         }
 
         // Apply optional whole-cube rigid rotation to ALL 27 cubies together
@@ -497,26 +632,41 @@ class Cube3DRenderer(
             }
         }
 
-        // Draw in-scene 3D directional curved arrow around the active layer OR entire cube!
-        if (wholeRot != null && wholeCubeArrowBuf != null) {
+        // Draw bold volumetric in-scene 3D directional curved arrow around the active layer OR entire cube!
+        if (wholeRot != null && wholeCubeArrowBuf != null && wholeCubeOutlineBuf != null) {
             CurvedArrowOverlayRenderer.buildWholeCubeArrowTransform(wholeRot, arrowTransform)
+            val wc = ArrowContrastMetrics.WHOLE_CUBE_EMERALD
             drawInScene3DArrow(
                 transform = arrowTransform,
                 buf = wholeCubeArrowBuf!!,
                 count = wholeCubeArrowCount,
-                sweepPhase = cycle,
-                r = 0.176f, g = 0.831f, b = 0.749f // Emerald-Cyan for whole-cube rotation
+                outlineBuf = wholeCubeOutlineBuf!!,
+                outlineCount = wholeCubeOutlineCount,
+                sweepPhase = arrowSweepPhase,
+                r = wc[0], g = wc[1], b = wc[2]
             )
-        } else if (move != null && quarterArrowBuf != null && halfArrowBuf != null) {
-            CurvedArrowOverlayRenderer.buildLayerArrowTransform(move, layerOffset = 1.02f, out = arrowTransform)
-            val (cr, cg, cb) = if (isCorrectionMove) {
-                Triple(0.961f, 0.620f, 0.043f)
-            } else {
-                Triple(0.220f, 0.741f, 0.973f)
-            }
+        } else if (move != null && quarterArrowBuf != null && halfArrowBuf != null && quarterOutlineBuf != null && halfOutlineBuf != null) {
+            CurvedArrowOverlayRenderer.buildLayerArrowTransform(move, layerOffset = 1.06f, out = arrowTransform)
+            val core = if (isCorrectionMove) ArrowContrastMetrics.WARNING_AMBER else ArrowContrastMetrics.ELECTRIC_CYAN_CORE
             val buf = if (move.isHalfTurn) halfArrowBuf!! else quarterArrowBuf!!
             val cnt = if (move.isHalfTurn) halfArrowCount else quarterArrowCount
-            drawInScene3DArrow(arrowTransform, buf, cnt, sweepPhase = cycle, r = cr, g = cg, b = cb)
+            val outBuf = if (move.isHalfTurn) halfOutlineBuf!! else quarterOutlineBuf!!
+            val outCnt = if (move.isHalfTurn) halfOutlineCount else quarterOutlineCount
+            drawInScene3DArrow(arrowTransform, buf, cnt, outBuf, outCnt, sweepPhase = arrowSweepPhase, r = core[0], g = core[1], b = core[2])
+        }
+
+        // Optional lightweight frame pacing for LOW/MID devices (0 = unconstrained 60/120 Hz VSync)
+        val fpsCap = targetFps
+        if (fpsCap > 0) {
+            val frameBudgetMs = 1000L / fpsCap
+            val spentMs = (System.nanoTime() - nowNs) / 1_000_000L
+            val sleepMs = frameBudgetMs - spentMs
+            if (sleepMs in 2L..40L) {
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                }
+            }
         }
     }
 
@@ -524,40 +674,44 @@ class Cube3DRenderer(
         transform: FloatArray,
         buf: FloatBuffer,
         count: Int,
+        outlineBuf: FloatBuffer,
+        outlineCount: Int,
         sweepPhase: Float,
         r: Float,
         g: Float,
         b: Float
     ) {
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        GLES30.glDepthMask(false)
-        GLES30.glDisable(GLES30.GL_CULL_FACE)
-        GLES30.glUseProgram(arrowProgram)
-        GLES30.glUniform1f(uArrowOpacityLoc, 1.0f)
-        GLES30.glUniform1f(uArrowSweepLoc, sweepPhase)
+        if (arrowProgram == 0) return
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDepthMask(false)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glUseProgram(arrowProgram)
+        if (uArrowOpacityLoc >= 0) GLES20.glUniform1f(uArrowOpacityLoc, 1.0f)
+        if (uArrowSweepLoc >= 0) GLES20.glUniform1f(uArrowSweepLoc, sweepPhase)
 
-        // Contrast outline
-        Matrix.scaleM(arrowOutlineMat, 0, transform, 0, 1.04f, 1.04f, 1.18f)
-        Matrix.multiplyMM(scratchMatrix, 0, modelMatrix, 0, arrowOutlineMat, 0)
-        Matrix.multiplyMM(cubieModelMatrix, 0, viewMatrix, 0, scratchMatrix, 0)
-        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, cubieModelMatrix, 0)
-        GLES30.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
-        GLES30.glUniform3f(uArrowColorLoc, 0.039f, 0.051f, 0.071f)
-        GLES30.glUniform1i(uArrowIsOutlineLoc, 1)
-        CurvedArrowOverlayRenderer.drawArrowBuffer(buf, count)
-
-        // Luminous body
         Matrix.multiplyMM(scratchMatrix, 0, modelMatrix, 0, transform, 0)
         Matrix.multiplyMM(cubieModelMatrix, 0, viewMatrix, 0, scratchMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, cubieModelMatrix, 0)
-        GLES30.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
-        GLES30.glUniform3f(uArrowColorLoc, r, g, b)
-        GLES30.glUniform1i(uArrowIsOutlineLoc, 0)
+        GLES20.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
+
+        // High-contrast dark obsidian outline on BOTH GLES 2.0 and GLES 3.0 with polygon offset
+        // so the dark border cleanly frames the core with zero Z-fighting seams at the arrowhead tip.
+        val outCol = ArrowContrastMetrics.OBSIDIAN_OUTLINE
+        GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL)
+        GLES20.glPolygonOffset(2.5f, 2.5f)
+        GLES20.glUniform3f(uArrowColorLoc, outCol[0], outCol[1], outCol[2])
+        if (uArrowIsOutlineLoc >= 0) GLES20.glUniform1i(uArrowIsOutlineLoc, 1)
+        CurvedArrowOverlayRenderer.drawArrowBuffer(outlineBuf, outlineCount)
+        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
+
+        // Luminous volumetric arrow core
+        GLES20.glUniform3f(uArrowColorLoc, r, g, b)
+        if (uArrowIsOutlineLoc >= 0) GLES20.glUniform1i(uArrowIsOutlineLoc, 0)
         CurvedArrowOverlayRenderer.drawArrowBuffer(buf, count)
 
-        GLES30.glDepthMask(true)
-        GLES30.glEnable(GLES30.GL_CULL_FACE)
+        GLES20.glDepthMask(true)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
     }
 
     private fun drawSticker(
@@ -575,10 +729,9 @@ class Cube3DRenderer(
     ) {
         val stickerIdx = face.offset + row * 3 + col
         val color = state.stickers[stickerIdx]
-        val stickerMat = FloatArray(16)
-        Matrix.translateM(stickerMat, 0, cubieMatrix, 0, tx, ty, tz)
+        Matrix.translateM(stickerMatrix, 0, cubieMatrix, 0, tx, ty, tz)
         if (abs(rotDeg) > 0.01f) {
-            Matrix.rotateM(stickerMat, 0, rotDeg, rx, ry, rz)
+            Matrix.rotateM(stickerMatrix, 0, rotDeg, rx, ry, rz)
         }
         val highlightMode = when {
             selected == stickerIdx -> 2 // Electric cyan selected ring
@@ -591,7 +744,7 @@ class Cube3DRenderer(
         drawGeometry(
             buffer = quadVertexBuffer!!,
             vertexCount = 6,
-            localModel = stickerMat,
+            localModel = stickerMatrix,
             color = color.rgbFloat,
             highlightMode = highlightMode,
             useGlyph = useGlyphs,
@@ -613,32 +766,32 @@ class Cube3DRenderer(
         Matrix.multiplyMM(scratchMatrix, 0, viewMatrix, 0, localModel, 0)
         Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, scratchMatrix, 0)
 
-        GLES30.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
-        GLES30.glUniformMatrix4fv(uModelLoc, 1, false, localModel, 0)
-        GLES30.glUniform3fv(uColorLoc, 1, color, 0)
-        GLES30.glUniform1i(uHighlightModeLoc, highlightMode)
-        GLES30.glUniform1i(uUseGlyphLoc, if (useGlyph) 1 else 0)
-        GLES30.glUniform1i(uGlyphIndexLoc, glyphIndex)
-        GLES30.glUniform1i(uGlyphDarkLoc, if (glyphDark) 1 else 0)
+        GLES20.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
+        if (uModelLoc >= 0) GLES20.glUniformMatrix4fv(uModelLoc, 1, false, localModel, 0)
+        GLES20.glUniform3fv(uColorLoc, 1, color, 0)
+        if (uHighlightModeLoc >= 0) GLES20.glUniform1i(uHighlightModeLoc, highlightMode)
+        if (uUseGlyphLoc >= 0) GLES20.glUniform1i(uUseGlyphLoc, if (useGlyph) 1 else 0)
+        if (uGlyphIndexLoc >= 0) GLES20.glUniform1i(uGlyphIndexLoc, glyphIndex)
+        if (uGlyphDarkLoc >= 0) GLES20.glUniform1i(uGlyphDarkLoc, if (glyphDark) 1 else 0)
 
         val strideBytes = 8 * 4 // 3 pos + 3 normal + 2 uv
         buffer.position(0)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, strideBytes, buffer)
+        GLES20.glEnableVertexAttribArray(0)
+        GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, strideBytes, buffer)
 
         buffer.position(3)
-        GLES30.glEnableVertexAttribArray(1)
-        GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, strideBytes, buffer)
+        GLES20.glEnableVertexAttribArray(1)
+        GLES20.glVertexAttribPointer(1, 3, GLES20.GL_FLOAT, false, strideBytes, buffer)
 
         buffer.position(6)
-        GLES30.glEnableVertexAttribArray(2)
-        GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, strideBytes, buffer)
+        GLES20.glEnableVertexAttribArray(2)
+        GLES20.glVertexAttribPointer(2, 2, GLES20.GL_FLOAT, false, strideBytes, buffer)
 
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, vertexCount)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertexCount)
 
-        GLES30.glDisableVertexAttribArray(0)
-        GLES30.glDisableVertexAttribArray(1)
-        GLES30.glDisableVertexAttribArray(2)
+        GLES20.glDisableVertexAttribArray(0)
+        GLES20.glDisableVertexAttribArray(1)
+        GLES20.glDisableVertexAttribArray(2)
     }
 
     private fun isCubieInFace(cx: Int, cy: Int, cz: Int, face: Face): Boolean = when (face) {
@@ -671,13 +824,13 @@ class Cube3DRenderer(
         return diff
     }
 
-    private fun buildColorblindGlyphAtlasTexture(): Int {
-        val cellSize = 128
+    private fun buildColorblindGlyphAtlasTexture(compact: Boolean): Int {
+        val cellSize = if (compact) 64 else 128
         val bmp = Bitmap.createBitmap(cellSize * 6, cellSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.WHITE
-            textSize = 68f
+            textSize = if (compact) 34f else 68f
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -689,36 +842,101 @@ class Cube3DRenderer(
             canvas.drawText(cubeColor.colorblindGlyph, cx, cy, paint)
         }
         val texIds = IntArray(1)
-        GLES30.glGenTextures(1, texIds, 0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texIds[0])
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLES20.glGenTextures(1, texIds, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
         bmp.recycle()
         return texIds[0]
     }
 
+    data class OneShotPhaseEvaluation(
+        val easedProgress: Float,
+        val isComplete: Boolean
+    )
+
     companion object {
+        private const val TAG = "CubeGuideGL"
         private val CUBIE_BODY_COLOR = floatArrayOf(0.068f, 0.086f, 0.122f)
 
-        internal fun compileProgram(vsSrc: String, fsSrc: String): Int {
-            val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc)
-            val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc)
-            val prog = GLES30.glCreateProgram()
-            GLES30.glAttachShader(prog, vs)
-            GLES30.glAttachShader(prog, fs)
-            GLES30.glLinkProgram(prog)
-            GLES30.glDeleteShader(vs)
-            GLES30.glDeleteShader(fs)
+        /**
+         * Computes the duration of a single-move or single-rotation demonstration at the
+         * requested beginner playback speed (Normal / Slow / Very Slow).
+         */
+        fun computeOneShotDurationSec(baseDurationSec: Float, speed: AnimationSpeed): Float =
+            (baseDurationSec / speed.speedMultiplier.coerceAtLeast(0.15f)).coerceIn(0.6f, 8.0f)
+
+        /**
+         * Evaluates a single-move one-shot animation:
+         *  - Brief lead-in hold at 0.0 so the user sees the exact starting cube state.
+         *  - Smooth eased single rotation from 0.0 -> 1.0.
+         *  - STOPS and HOLDS at 1.0 (exact resulting state) until the user taps Replay or advances.
+         */
+        fun evaluateOneShotPhase(
+            elapsedSec: Float,
+            durationSec: Float,
+            reduceMotion: Boolean
+        ): OneShotPhaseEvaluation {
+            if (reduceMotion) return OneShotPhaseEvaluation(easedProgress = 1f, isComplete = true)
+            val safeDur = durationSec.coerceAtLeast(0.25f)
+            val norm = (elapsedSec / safeDur).coerceIn(0f, 1f)
+            if (norm < 0.16f) return OneShotPhaseEvaluation(0f, false)
+            if (norm >= 0.88f) return OneShotPhaseEvaluation(1f, true)
+            val t = ((norm - 0.16f) / 0.72f).coerceIn(0f, 1f)
+            val smooth = t * t * (3f - 2f * t)
+            return OneShotPhaseEvaluation(smooth, false)
+        }
+
+        /**
+         * Compiles & links a GLSL program with explicit attribute locations (`glBindAttribLocation`)
+         * and strict status checking so GLES 2.0 and GLES 3.0 shaders both work cleanly without
+         * relying on `layout(location = ...)` support. Returns 0 on failure for automatic fallback.
+         */
+        internal fun compileProgram(
+            vsSrc: String,
+            fsSrc: String,
+            attribBindings: List<Pair<Int, String>> = emptyList()
+        ): Int {
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
+            if (vs == 0) return 0
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+            if (fs == 0) {
+                GLES20.glDeleteShader(vs)
+                return 0
+            }
+            val prog = GLES20.glCreateProgram()
+            GLES20.glAttachShader(prog, vs)
+            GLES20.glAttachShader(prog, fs)
+            for ((loc, name) in attribBindings) {
+                GLES20.glBindAttribLocation(prog, loc, name)
+            }
+            GLES20.glLinkProgram(prog)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            if (linkStatus[0] == 0) {
+                Log.w(TAG, "Shader link failed: ${GLES20.glGetProgramInfoLog(prog)}")
+                GLES20.glDeleteProgram(prog)
+                return 0
+            }
             return prog
         }
 
         private fun compileShader(type: Int, src: String): Int {
-            val s = GLES30.glCreateShader(type)
-            GLES30.glShaderSource(s, src)
-            GLES30.glCompileShader(s)
+            val s = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(s, src)
+            GLES20.glCompileShader(s)
+            val compiled = IntArray(1)
+            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, compiled, 0)
+            if (compiled[0] == 0) {
+                Log.w(TAG, "Shader compile failed: ${GLES20.glGetShaderInfoLog(s)}")
+                GLES20.glDeleteShader(s)
+                return 0
+            }
             return s
         }
 
@@ -788,10 +1006,72 @@ class Cube3DRenderer(
                 .apply { put(data); position(0) }
         }
 
-        private const val VERTEX_SHADER = """#version 300 es
-            layout(location = 0) in vec3 aPos;
-            layout(location = 1) in vec3 aNormal;
-            layout(location = 2) in vec2 aUv;
+        // ---- Baseline OpenGL ES 2.0 Shaders (GLSL ES 1.00 — low-end & older GPU safe) ----
+        internal const val VERTEX_SHADER_GLES2 = """
+            attribute vec3 aPos;
+            attribute vec3 aNormal;
+            attribute vec2 aUv;
+            uniform mat4 uMVP;
+            uniform mat4 uModel;
+            varying vec3 vNormal;
+            varying vec2 vUv;
+            void main() {
+                vNormal = normalize((uModel * vec4(aNormal, 0.0)).xyz);
+                vUv = aUv;
+                gl_Position = uMVP * vec4(aPos, 1.0);
+            }
+        """
+
+        internal const val FRAGMENT_SHADER_GLES2 = """
+            precision mediump float;
+            varying vec3 vNormal;
+            varying vec2 vUv;
+            uniform vec3 uBaseColor;
+            uniform int uHighlightMode;
+            uniform int uUseGlyph;
+            uniform int uGlyphIndex;
+            uniform int uGlyphDark;
+            uniform sampler2D uGlyphAtlas;
+
+            void main() {
+                vec2 p = abs(vUv - vec2(0.5)) * 2.0;
+                float cornerDist = length(max(p - vec2(0.78), vec2(0.0)));
+                if (cornerDist > 0.22) {
+                    discard;
+                }
+
+                vec3 N = normalize(vNormal);
+                vec3 L1 = normalize(vec3(3.2, 4.5, 6.0));
+                float diff = max(dot(N, L1), 0.0);
+                vec3 col = uBaseColor * (0.48 + 0.52 * diff);
+
+                if (uUseGlyph == 1) {
+                    vec2 atlasUv = vec2((float(uGlyphIndex) + vUv.x) / 6.0, vUv.y);
+                    float mask = texture2D(uGlyphAtlas, atlasUv).a;
+                    vec3 glyphInk = (uGlyphDark == 1) ? vec3(0.039, 0.051, 0.071) : vec3(0.98, 0.99, 1.0);
+                    col = mix(col, glyphInk, mask * 0.92);
+                }
+
+                float edge = max(p.x, p.y);
+                if (uHighlightMode == 1 && edge > 0.78) {
+                    col = vec3(0.961, 0.620, 0.043);
+                } else if (uHighlightMode == 2 && edge > 0.74) {
+                    col = vec3(0.220, 0.741, 0.973);
+                } else if (uHighlightMode == 3 && edge > 0.80) {
+                    col = vec3(0.220, 0.741, 0.973);
+                } else if (uHighlightMode == 4 && edge > 0.72) {
+                    col = vec3(0.133, 0.773, 0.369);
+                }
+
+                gl_FragColor = vec4(col, 1.0);
+            }
+        """
+
+        // ---- Enhanced OpenGL ES 3.0 Shaders (Blinn-Phong + Fresnel rim + animated pulse) ----
+        internal const val VERTEX_SHADER_GLES3 = """#version 300 es
+            in vec3 aPos;
+            in vec3 aNormal;
+            in vec2 aUv;
             uniform mat4 uMVP;
             uniform mat4 uModel;
             out vec3 vNormal;
@@ -806,7 +1086,7 @@ class Cube3DRenderer(
             }
         """
 
-        private const val FRAGMENT_SHADER = """#version 300 es
+        internal const val FRAGMENT_SHADER_GLES3 = """#version 300 es
             precision mediump float;
             in vec3 vNormal;
             in vec3 vWorldPos;
@@ -841,7 +1121,7 @@ class Cube3DRenderer(
                 float spec = pow(max(dot(N, H), 0.0), 36.0) * 0.24;
                 float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2) * 0.22;
 
-                vec3 col = uBaseColor * (0.36 + 0.64 * diff1 + diff2) + vec3(spec) + uRimColor * fresnel;
+                vec3 col = uBaseColor * (0.42 + 0.58 * diff1 + diff2) + vec3(spec) + uRimColor * fresnel;
 
                 // Optional WCAG colorblind symbol overlay
                 if (uUseGlyph == 1) {

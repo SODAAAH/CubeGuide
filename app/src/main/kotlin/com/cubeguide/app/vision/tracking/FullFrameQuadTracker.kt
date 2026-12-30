@@ -120,8 +120,9 @@ class FullFrameQuadTracker(
         val maxY = predicted.maxOf { it.y }.roundToInt().coerceIn(minY + 1, frameHeight)
         val baseRect = PixelRect(minX, minY, maxX - minX, maxY - minY)
 
-        // Wider ROI during occlusion grace or fast motion
-        val expandRatio = if (mode == QuadTrackerMode.OCCLUDED_GRACE) 0.55f else 0.38f
+        // Expand ROI enough to include adjacent cube faces sharing an edge (up to ~1.05x face width)
+        // so simultaneous multi-face detection never starves a second visible face during hold frames.
+        val expandRatio = if (mode == QuadTrackerMode.OCCLUDED_GRACE) 1.25f else 1.10f
         val roi = PreviewToAnalysisMapper.expandClamped(
             rect = baseRect,
             expandRatio = expandRatio,

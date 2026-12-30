@@ -8,23 +8,31 @@ import android.view.MotionEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.cubeguide.app.CubeGuideApplication
+import com.cubeguide.app.model.AnimationSpeed
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.Face
 import com.cubeguide.app.model.WholeCubeRotationStep
+import com.cubeguide.app.system.GraphicsPath
 import kotlin.math.hypot
 
 /**
- * Reusable Compose wrapper around Cube3DRenderer (OpenGL ES 3.0).
- * Supports smooth 1-finger orbit drag, exact 3D raycast tap-to-pick sticker selection,
- * auto-focus on suspect stickers, animated layer turn demonstrations, and lifecycle pause/resume.
+ * Reusable Compose wrapper around Cube3DRenderer hosted inside `GLTextureView` (OpenGL ES 2.0 / 3.0).
+ *
+ * Using `GLTextureView` guarantees:
+ *  - Clean Jetpack Compose rounded-corner clipping & overlays (no sharp opaque SurfaceView seams).
+ *  - Zero z-order or SurfaceFlinger collisions with CameraX PreviewView or AR Arrow Overlay.
+ *  - Reliable rendering across step transitions and simultaneous dual-cube Orientation Guidance.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -40,20 +48,41 @@ fun InteractiveCube3D(
     highlightFrontAndTopCenters: Boolean = false,
     isCorrectionMove: Boolean = false,
     slowMotion: Boolean = false,
+    animationSpeed: AnimationSpeed = AnimationSpeed.NORMAL,
+    oneShotDemo: Boolean = true,
     replayNonce: Int = 0,
     animationPaused: Boolean = false,
     ambientAutoSpin: Boolean = false,
     emeraldCelebrationHalo: Boolean = false,
     interactive: Boolean = true,
     targetViewportFill: Float = 0.56f,
-    zOrderOnTop: Boolean = false,
+    zOrderOnTop: Boolean = false, // Retained for API compatibility; GLTextureView composes cleanly in-tree
+    graphicsPath: GraphicsPath? = null,
+    useCompactGlyphAtlas: Boolean? = null,
+    targetFps: Int? = null,
     focusStickerTrigger: Pair<Int, Int>? = null, // (nonce, stickerIndex)
     viewAnglesTrigger: Pair<Int, Pair<Float, Float>>? = null, // (nonce, yaw to pitch)
     backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f),
+    onDemoAnimationComplete: (() -> Unit)? = null,
     onStickerTapped: ((Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { androidx.core.content.ContextCompat.getMainExecutor(context) }
+    val latestOnComplete by rememberUpdatedState(onDemoAnimationComplete)
+    val latestOnStickerTapped by rememberUpdatedState(onStickerTapped)
+    val capabilityMgr = remember(context) {
+        (context.applicationContext as? CubeGuideApplication)?.deviceCapabilities
+    }
+    val resolvedGraphicsPath = remember(graphicsPath, capabilityMgr) {
+        graphicsPath ?: capabilityMgr?.currentProfile?.graphicsPath ?: GraphicsPath.BASELINE_GLES2
+    }
+    val resolvedCompactAtlas = remember(useCompactGlyphAtlas, resolvedGraphicsPath, capabilityMgr) {
+        useCompactGlyphAtlas ?: capabilityMgr?.currentProfile?.useCompactGlyphAtlas
+            ?: (resolvedGraphicsPath == GraphicsPath.BASELINE_GLES2)
+    }
+    val resolvedTargetFps = targetFps ?: capabilityMgr?.currentProfile?.targetRenderFps ?: 0
+
     val reduceMotion = remember(context) {
         val scale = try {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
@@ -63,16 +92,36 @@ fun InteractiveCube3D(
         scale == 0f
     }
 
-    val renderer = remember(ambientAutoSpin, emeraldCelebrationHalo, targetViewportFill) {
+    val renderer = remember(ambientAutoSpin, emeraldCelebrationHalo, targetViewportFill, resolvedGraphicsPath, resolvedCompactAtlas) {
         Cube3DRenderer(
             backgroundColor = backgroundColor,
             ambientAutoSpin = ambientAutoSpin,
             emeraldCelebrationHalo = emeraldCelebrationHalo,
-            targetViewportFill = targetViewportFill
+            targetViewportFill = targetViewportFill,
+            requestedGraphicsPath = resolvedGraphicsPath,
+            useCompactGlyphAtlas = resolvedCompactAtlas,
+            targetFps = resolvedTargetFps,
+            onGpuInfoDetected = { gpuName, ext ->
+                capabilityMgr?.updateGpuMetadata(gpuName, ext)
+            }
         )
     }
 
-    var glViewRef = remember { arrayOfNulls<GLSurfaceView>(1) }
+    val glViewRef = remember { arrayOfNulls<GLTextureView>(1) }
+    val isStaticReference = animatedMove == null &&
+        animatedWholeCubeRotation == null &&
+        !ambientAutoSpin &&
+        !interactive
+    val effectiveIntervalMs = when {
+        isStaticReference -> 80L
+        resolvedTargetFps > 0 -> (1000L / resolvedTargetFps).coerceIn(16L, 66L)
+        else -> 16L
+    }
+
+    LaunchedEffect(resolvedTargetFps, effectiveIntervalMs) {
+        renderer.targetFps = resolvedTargetFps
+        glViewRef[0]?.setTargetFrameIntervalMs(effectiveIntervalMs)
+    }
 
     LaunchedEffect(
         cubeState,
@@ -85,6 +134,8 @@ fun InteractiveCube3D(
         highlightFrontAndTopCenters,
         isCorrectionMove,
         slowMotion,
+        animationSpeed,
+        oneShotDemo,
         animationPaused,
         reduceMotion
     ) {
@@ -98,8 +149,16 @@ fun InteractiveCube3D(
         renderer.highlightFrontAndTopCenters = highlightFrontAndTopCenters
         renderer.isCorrectionMove = isCorrectionMove
         renderer.slowMotion = slowMotion
+        renderer.animationSpeed = animationSpeed
+        renderer.oneShotDemo = oneShotDemo
         renderer.animationPaused = animationPaused
         renderer.reduceMotion = reduceMotion
+        renderer.onDemoAnimationComplete = {
+            val cb = latestOnComplete
+            if (cb != null) {
+                mainExecutor.execute { cb() }
+            }
+        }
     }
 
     LaunchedEffect(replayNonce) {
@@ -137,14 +196,10 @@ fun InteractiveCube3D(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            GLSurfaceView(ctx).apply {
-                setEGLContextClientVersion(3)
-                setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-                if (zOrderOnTop) {
-                    setZOrderOnTop(true)
-                }
+            GLTextureView(ctx).apply {
+                setEGLContextClientVersion(if (resolvedGraphicsPath == GraphicsPath.ENHANCED_GLES3) 3 else 2)
+                setTargetFrameIntervalMs(effectiveIntervalMs)
                 setRenderer(renderer)
-                renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
 
                 if (interactive) {
                     var downX = 0f
@@ -173,10 +228,11 @@ fun InteractiveCube3D(
                                 true
                             }
                             MotionEvent.ACTION_UP -> {
-                                if (!dragged && onStickerTapped != null) {
+                                val tapCb = latestOnStickerTapped
+                                if (!dragged && tapCb != null) {
                                     val picked = renderer.pickSticker(event.x, event.y)
                                     if (picked != null) {
-                                        onStickerTapped(picked)
+                                        tapCb(picked)
                                     }
                                 }
                                 v.parent?.requestDisallowInterceptTouchEvent(false)
@@ -206,10 +262,16 @@ fun ArArrowOverlayView(
     currentWholeCubeRotation: WholeCubeRotationStep? = null,
     isCorrectionMove: Boolean,
     isPaused: Boolean,
+    graphicsPath: GraphicsPath? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val resolvedGraphicsPath = remember(graphicsPath, context) {
+        graphicsPath
+            ?: (context.applicationContext as? CubeGuideApplication)?.deviceCapabilities?.currentProfile?.graphicsPath
+            ?: GraphicsPath.BASELINE_GLES2
+    }
     val reduceMotion = remember(context) {
         val scale = try {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
@@ -221,7 +283,8 @@ fun ArArrowOverlayView(
 
     var glViewRef = remember { arrayOfNulls<GLSurfaceView>(1) }
 
-    LaunchedEffect(currentViewMove, currentWholeCubeRotation, isCorrectionMove, isPaused, reduceMotion) {
+    LaunchedEffect(currentViewMove, currentWholeCubeRotation, isCorrectionMove, isPaused, reduceMotion, resolvedGraphicsPath) {
+        renderer.requestedGraphicsPath = resolvedGraphicsPath
         renderer.currentViewMove = currentViewMove
         renderer.currentWholeCubeRotation = currentWholeCubeRotation
         renderer.isCorrectionMove = isCorrectionMove
@@ -248,8 +311,10 @@ fun ArArrowOverlayView(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
+            renderer.requestedGraphicsPath = resolvedGraphicsPath
             GLSurfaceView(ctx).apply {
-                setEGLContextClientVersion(3)
+                setEGLContextClientVersion(if (resolvedGraphicsPath == GraphicsPath.ENHANCED_GLES3) 3 else 2)
+                preserveEGLContextOnPause = true
                 setEGLConfigChooser(8, 8, 8, 8, 16, 0)
                 holder.setFormat(PixelFormat.TRANSLUCENT)
                 setZOrderMediaOverlay(true)

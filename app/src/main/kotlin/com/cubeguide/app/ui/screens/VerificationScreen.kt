@@ -25,6 +25,8 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Shuffle
@@ -35,10 +37,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -145,6 +151,7 @@ fun VerificationScreen(
         // Diagnostic explanation banner when invalid or low-confidence tiles exist
         when (val vr = state.validationResult) {
             is ValidationResult.Invalid -> {
+                var showTechnical by remember(vr.code, vr.technicalDetails) { mutableStateOf(false) }
                 Spacer(Modifier.height(8.dp))
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -154,12 +161,41 @@ fun VerificationScreen(
                         .fillMaxWidth()
                         .clickable(onClick = onFocusSuspect)
                 ) {
-                    Text(
-                        text = vr.explanation,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = CubeGuideColors.TextPrimary,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = vr.explanation,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CubeGuideColors.TextPrimary
+                        )
+                        if (vr.technicalDetails.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.clickable { showTechnical = !showTechnical }
+                            ) {
+                                Text(
+                                    text = if (showTechnical) "Hide technical details" else "Technical details",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CubeGuideColors.TextMuted
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = if (showTechnical) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                    contentDescription = null,
+                                    tint = CubeGuideColors.TextMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            if (showTechnical) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = vr.technicalDetails,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CubeGuideColors.TextSecondary
+                                )
+                            }
+                        }
+                    }
                 }
             }
             is ValidationResult.Valid -> {
@@ -332,20 +368,22 @@ fun VerificationScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            TextButton(
+            OutlinedButton(
                 onClick = { onRescanFace(selectedFace) },
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
                 modifier = Modifier.height(52.dp)
             ) {
                 Icon(
                     imageVector = Icons.Outlined.CameraAlt,
                     contentDescription = null,
-                    tint = CubeGuideColors.TextSecondary,
+                    tint = CubeGuideColors.TextPrimary,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = "Rescan ${selectedFace.code}",
-                    color = CubeGuideColors.TextSecondary
+                    color = CubeGuideColors.TextPrimary
                 )
             }
 

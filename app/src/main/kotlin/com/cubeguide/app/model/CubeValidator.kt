@@ -16,7 +16,8 @@ sealed interface ValidationResult {
         val code: ValidationErrorCode,
         val headline: String,
         val explanation: String,
-        val suspectIndices: List<Int>
+        val suspectIndices: List<Int>,
+        val technicalDetails: String = ""
     ) : ValidationResult
 }
 
@@ -121,8 +122,9 @@ object CubeValidator {
             return ValidationResult.Invalid(
                 code = ValidationErrorCode.INVALID_COLOR_COUNTS,
                 headline = "Color count mismatch",
-                explanation = "Every color must appear exactly 9 times ($detail). Check the highlighted stickers.",
-                suspectIndices = suspects
+                explanation = "Each color needs 9 stickers total. Tap the highlighted stickers to fix any misread colors.",
+                suspectIndices = suspects,
+                technicalDetails = "Per-color counts: $detail"
             )
         }
 
@@ -227,8 +229,9 @@ object CubeValidator {
             return ValidationResult.Invalid(
                 code = ValidationErrorCode.CORNER_ORIENTATION_ERROR,
                 headline = "Twisted corner detected",
-                explanation = "Corner orientations don't balance (sum mod 3 = $cornerTwistSum). Fix a misread corner sticker or check if a corner on your physical cube was twisted.",
-                suspectIndices = rankByConfidence(cornerStickers, confidenceMargins).take(3)
+                explanation = "One corner looks twisted or misread — check the highlighted corner stickers, or verify a corner wasn't twisted on your cube.",
+                suspectIndices = rankByConfidence(cornerStickers, confidenceMargins).take(3),
+                technicalDetails = "Corner orientation sum mod 3 = $cornerTwistSum (expected 0)"
             )
         }
 
@@ -239,8 +242,9 @@ object CubeValidator {
             return ValidationResult.Invalid(
                 code = ValidationErrorCode.EDGE_ORIENTATION_ERROR,
                 headline = "Flipped edge detected",
-                explanation = "An odd number of edges are flipped. Check the highlighted edge stickers (often red/orange or white/yellow) or check for a popped edge piece.",
-                suspectIndices = rankByConfidence(edgeStickers, confidenceMargins).take(3)
+                explanation = "One edge looks flipped or misread — check the highlighted edge stickers (often red/orange or white/yellow).",
+                suspectIndices = rankByConfidence(edgeStickers, confidenceMargins).take(3),
+                technicalDetails = "Edge orientation flip sum mod 2 = $edgeFlipSum (expected 0)"
             )
         }
 
@@ -251,9 +255,10 @@ object CubeValidator {
             val nonCenters = (0 until 54).filter { it % 9 != 4 }
             return ValidationResult.Invalid(
                 code = ValidationErrorCode.PARITY_MISMATCH,
-                headline = "Impossible swap parity",
-                explanation = "Corner and edge swap parities disagree. Two same-color stickers may be swapped in the scan, or two pieces were physically swapped.",
-                suspectIndices = rankByConfidence(nonCenters, confidenceMargins).take(3)
+                headline = "Swapped sticker detected",
+                explanation = "Two pieces look swapped — check the highlighted stickers for a color mix-up, or check if two pieces were reassembled swapped.",
+                suspectIndices = rankByConfidence(nonCenters, confidenceMargins).take(3),
+                technicalDetails = "Permutation parity mismatch: corner parity=$cParity, edge parity=$eParity"
             )
         }
 
