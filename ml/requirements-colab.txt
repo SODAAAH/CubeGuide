@@ -10,4 +10,4 @@ httpx>=0.27.0
 PyYAML>=6.0.1
 tqdm>=4.66.0
 # Optional (only used when ROBOFLOW_API_KEY secret is configured in Colab)
-roboflow>=1.1.45
+roboflow>=1.7.5
