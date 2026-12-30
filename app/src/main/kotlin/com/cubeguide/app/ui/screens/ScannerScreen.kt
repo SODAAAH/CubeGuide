@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -53,7 +52,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -63,9 +61,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -75,16 +75,21 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.Face
 import com.cubeguide.app.system.ThermalStateSnapshot
+import com.cubeguide.app.system.ThermalTier
 import com.cubeguide.app.ui.ScannerUiState
 import com.cubeguide.app.ui.theme.CubeGuideColors
 import com.cubeguide.app.vision.camera.Camera2InteropHelper
-import com.cubeguide.app.vision.camera.NormalizedRect
+import com.cubeguide.app.vision.camera.NormPoint
 import com.cubeguide.app.vision.color.FaceLabObservation
 import com.cubeguide.app.vision.tracking.CubeFaceAnalyzer
+import com.cubeguide.app.vision.tracking.CubeScanPipeline
 import com.cubeguide.app.vision.tracking.ManualCaptureDecision
+import com.cubeguide.app.vision.tracking.ProjectiveTransform
+import com.cubeguide.app.vision.tracking.Pt2D
 import com.cubeguide.app.vision.tracking.ScanFrameFeedback
 import com.cubeguide.app.vision.tracking.ScannerState
 import java.util.concurrent.Executors
+import kotlin.math.hypot
 
 @Composable
 fun ScannerScreen(
@@ -134,10 +139,6 @@ fun ScannerScreen(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
-    var previewWidthPx by remember { mutableIntStateOf(0) }
-    var previewHeightPx by remember { mutableIntStateOf(0) }
-    var previewOriginX by remember { mutableStateOf(0f) }
-    var previewOriginY by remember { mutableStateOf(0f) }
 
     val latestThermal by rememberUpdatedState(thermalState)
 
@@ -182,16 +183,12 @@ fun ScannerScreen(
             .fillMaxSize()
             .background(CubeGuideColors.BgBase)
     ) {
-        // Full-bleed CameraX preview (16:9 matching portrait smartphone sensor + explicit 1.0x zoom)
+        // Full-bleed main 1x CameraX preview (zero fixed-box cropping; viewport size synced for FILL_CENTER mapping)
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { coords ->
-                    previewWidthPx = coords.size.width
-                    previewHeightPx = coords.size.height
-                    val pos = coords.positionInRoot()
-                    previewOriginX = pos.x
-                    previewOriginY = pos.y
+                    analyzer.updatePreviewViewport(coords.size.width, coords.size.height)
                 },
             factory = { ctx ->
                 val previewView = PreviewView(ctx).apply {
@@ -227,8 +224,19 @@ fun ScannerScreen(
 
                         imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                             try {
-                                val interval = latestThermal.tier.cvIntervalMs.coerceAtLeast(45L)
-                                val fb = analyzer.analyzeFrame(imageProxy, minIntervalMs = interval)
+                                val tier = latestThermal.tier
+                                val interval = tier.cvIntervalMs.coerceAtLeast(45L)
+                                val maxCandidates = when (tier) {
+                                    ThermalTier.COOL -> 6
+                                    ThermalTier.WARM -> 5
+                                    ThermalTier.HOT -> 4
+                                    ThermalTier.CRITICAL -> 3
+                                }
+                                val fb = analyzer.analyzeFrame(
+                                    image = imageProxy,
+                                    minIntervalMs = interval,
+                                    maxCandidates = maxCandidates
+                                )
                                 if (fb != null) {
                                     ContextCompat.getMainExecutor(ctx).execute {
                                         onFrameFeedback(fb)
@@ -262,9 +270,9 @@ fun ScannerScreen(
             }
         )
 
-        // Centered 3x3 Alignment Reticle Overlay (58% width for comfortable 12-15 cm working distance)
-        val scanState = state.liveFeedback?.scannerState ?: ScannerState.SEARCHING_FOR_CUBE
-        val bracketColor = when (scanState) {
+        val feedback = state.liveFeedback
+        val scanState = feedback?.scannerState ?: ScannerState.SEARCHING_FOR_CUBE
+        val accentColor = when (scanState) {
             ScannerState.CAPTURED, ScannerState.READY_TO_CAPTURE -> CubeGuideColors.SuccessGreen
             ScannerState.CUBE_DETECTED, ScannerState.ANALYZING_COLORS, ScannerState.WAITING_FOR_NEXT_FACE ->
                 CubeGuideColors.AccentCyan
@@ -272,119 +280,101 @@ fun ScannerScreen(
             ScannerState.SEARCHING_FOR_CUBE -> CubeGuideColors.BorderInteractive
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 136.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                // Status & Guidance Micro-Pill above reticle
-                val feedback = state.liveFeedback
-                val bannerText = state.manualCaptureError
-                    ?: feedback?.hintMessage
-                    ?: "Position your Rubik's Cube inside the frame."
-                val pillColor = when {
-                    state.manualCaptureError != null -> CubeGuideColors.WarningAmber
-                    scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE ->
-                        CubeGuideColors.SuccessGreen
-                    scanState == ScannerState.ALIGNING || scanState == ScannerState.LOW_CONFIDENCE ->
-                        CubeGuideColors.WarningAmber
-                    scanState == ScannerState.CUBE_DETECTED || scanState == ScannerState.ANALYZING_COLORS ->
-                        CubeGuideColors.AccentCyan
-                    else -> CubeGuideColors.TextPrimary
-                }
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = CubeGuideColors.HudScrim,
-                    border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim)
-                ) {
-                    Text(
-                        text = bannerText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = pillColor,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
+        // Full-Screen Dynamic Cube-Following Polygon & Perspective 3x3 Grid Overlay
+        // (Zero fixed reticle box: adapts directly to the detected physical cube anywhere in view!)
+        DynamicCubeTrackingOverlay(
+            trackedQuadNorm = if (feedback?.quadDetected == true) feedback.trackedQuadPreviewNorm else null,
+            accentColor = accentColor,
+            holdProgress = feedback?.holdProgress ?: 0f,
+            modifier = Modifier.fillMaxSize()
+        )
 
-                // 3x3 Reticle measured in root coords and synced directly to CubeFaceAnalyzer!
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.58f)
-                        .aspectRatio(1f)
-                        .onGloballyPositioned { coords ->
-                            if (previewWidthPx > 0 && previewHeightPx > 0) {
-                                val pos = coords.positionInRoot()
-                                val left = ((pos.x - previewOriginX) / previewWidthPx).coerceIn(0f, 1f)
-                                val top = ((pos.y - previewOriginY) / previewHeightPx).coerceIn(0f, 1f)
-                                val right = ((pos.x - previewOriginX + coords.size.width) / previewWidthPx).coerceIn(left, 1f)
-                                val bottom = ((pos.y - previewOriginY + coords.size.height) / previewHeightPx).coerceIn(top, 1f)
-                                analyzer.updatePreviewGeometry(
-                                    width = previewWidthPx,
-                                    height = previewHeightPx,
-                                    normGuide = NormalizedRect(left, top, right, bottom)
-                                )
-                            }
-                        }
-                ) {
-                    ScannerReticleCanvas(
-                        bracketColor = bracketColor,
-                        holdProgress = state.liveFeedback?.holdProgress ?: 0f,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            }
-        }
-
-        // Top Translucent Scrim Bar (Close, Progress Pill + State Label, Torch)
-        Surface(
-            color = CubeGuideColors.HudScrim,
-            border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
-            shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
+        // Top Translucent Scrim Bar + Floating Status Pill (leaves entire camera center unobstructed)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.TopCenter)
+                .align(Alignment.TopCenter),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                modifier = Modifier
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Surface(
+                color = CubeGuideColors.HudScrim,
+                border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
+                shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "Close scanner",
-                        tint = CubeGuideColors.TextPrimary
-                    )
-                }
+                Row(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Close scanner",
+                            tint = CubeGuideColors.TextPrimary
+                        )
+                    }
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = if (state.singleRescanFace != null) {
-                            "Rescan ${state.activeFace.displayName} Face"
-                        } else {
-                            "${state.capturedCount} of 6 Faces"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = CubeGuideColors.TextPrimary
-                    )
-                    Text(
-                        text = scannerStateLabel(scanState) + if (state.aeAwbLocked) " • AE/AWB Locked" else "",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = bracketColor
-                    )
-                }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = if (state.singleRescanFace != null) {
+                                "Rescan ${state.activeFace.displayName} Face"
+                            } else {
+                                "${state.capturedCount} of 6 Faces"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = CubeGuideColors.TextPrimary
+                        )
+                        Text(
+                            text = scannerStateLabel(scanState) + if (state.aeAwbLocked) " • Exposure Locked" else "",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = accentColor
+                        )
+                    }
 
-                IconButton(onClick = onToggleTorch, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        imageVector = if (state.torchEnabled) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
-                        contentDescription = if (state.torchEnabled) "Turn off flashlight" else "Turn on flashlight",
-                        tint = if (state.torchEnabled) CubeGuideColors.AccentCyan else CubeGuideColors.TextPrimary
-                    )
+                    IconButton(onClick = onToggleTorch, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            imageVector = if (state.torchEnabled) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
+                            contentDescription = if (state.torchEnabled) "Turn off flashlight" else "Turn on flashlight",
+                            tint = if (state.torchEnabled) CubeGuideColors.AccentCyan else CubeGuideColors.TextPrimary
+                        )
+                    }
                 }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Dynamic Plain-Language Status Pill
+            val bannerText = state.manualCaptureError
+                ?: feedback?.hintMessage
+                ?: CubeScanPipeline.MSG_SEARCHING
+            val pillColor = when {
+                state.manualCaptureError != null -> CubeGuideColors.WarningAmber
+                scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE ->
+                    CubeGuideColors.SuccessGreen
+                scanState == ScannerState.ALIGNING || scanState == ScannerState.LOW_CONFIDENCE ->
+                    CubeGuideColors.WarningAmber
+                scanState == ScannerState.CUBE_DETECTED ||
+                    scanState == ScannerState.ANALYZING_COLORS ||
+                    scanState == ScannerState.WAITING_FOR_NEXT_FACE ->
+                    CubeGuideColors.AccentCyan
+                else -> CubeGuideColors.TextPrimary
+            }
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = CubeGuideColors.HudScrim,
+                border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
+                modifier = Modifier.padding(horizontal = 20.dp)
+            ) {
+                Text(
+                    text = bannerText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = pillColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
             }
         }
 
@@ -428,7 +418,7 @@ fun ScannerScreen(
             }
         }
 
-        // Bottom Frosted Thumb-Zone Scan Guide Sheet
+        // Bottom Frosted Thumb-Zone Scan Sheet
         Surface(
             color = CubeGuideColors.HudScrim,
             border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
@@ -474,14 +464,14 @@ fun ScannerScreen(
 
                 Spacer(Modifier.height(12.dp))
 
-                // Live 3x3 Preview Swatch (explicit '?' for UNKNOWN) + Plain-Language Rotation Cue
+                // Live Rectified 3x3 Preview Swatch + Natural Rotation Cue
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     LiveMiniGrid3x3(
-                        colors = state.liveFeedback?.provisionalColors ?: List(9) { null },
+                        colors = feedback?.provisionalColors ?: List(9) { null },
                         showGlyphs = showColorblindGlyphs,
                         modifier = Modifier.size(64.dp)
                     )
@@ -499,7 +489,7 @@ fun ScannerScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         LinearProgressIndicator(
-                            progress = { state.liveFeedback?.holdProgress ?: 0f },
+                            progress = { feedback?.holdProgress ?: 0f },
                             color = if (scanState == ScannerState.CAPTURED || scanState == ScannerState.READY_TO_CAPTURE) {
                                 CubeGuideColors.SuccessGreen
                             } else {
@@ -516,15 +506,26 @@ fun ScannerScreen(
 
                 Spacer(Modifier.height(12.dp))
 
-                // Action Row: Rescan + Validated Manual Capture
-                val canCapture = state.liveFeedback?.canManualCapture == true
+                // Action Row: Rescan + Validated Manual Capture Fallback
+                val canCapture = feedback?.canManualCapture == true
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
-                            analyzer.resetHold()
+                            if (state.singleRescanFace != null) {
+                                analyzer.removeCapturedFace(state.singleRescanFace)
+                            } else if (state.capturedCount <= 1) {
+                                analyzer.resetHold()
+                            } else {
+                                val targetStep = if (state.capturedFaces.containsKey(state.activeFace)) {
+                                    state.stepIndex
+                                } else {
+                                    (state.stepIndex - 1).coerceAtLeast(0)
+                                }
+                                analyzer.removeCapturedFace(Face.SCAN_ORDER[targetStep])
+                            }
                             onRescanFace()
                         },
                         shape = RoundedCornerShape(24.dp),
@@ -545,7 +546,7 @@ fun ScannerScreen(
 
                     Button(
                         onClick = {
-                            when (val decision = analyzer.validateManualCapture(state.liveFeedback)) {
+                            when (val decision = analyzer.validateManualCapture(feedback)) {
                                 is ManualCaptureDecision.Accepted -> onManualCaptureAccepted(decision.observation)
                                 is ManualCaptureDecision.Rejected -> onManualCaptureRejected(decision.reason)
                             }
@@ -573,45 +574,131 @@ fun ScannerScreen(
     }
 }
 
+/**
+ * Dynamic full-screen tracking overlay that surrounds the physically detected Rubik's Cube face
+ * wherever it appears in the camera frame — adapting to position, scale, rotation, and perspective
+ * tilt without any fixed center box.
+ */
 @Composable
-private fun ScannerReticleCanvas(
-    bracketColor: Color,
+private fun DynamicCubeTrackingOverlay(
+    trackedQuadNorm: List<NormPoint>?,
+    accentColor: Color,
     holdProgress: Float,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val cornerLen = w * 0.16f
-        val stroke = 3.5.dp.toPx()
 
-        // Inner 3x3 hairline grid
-        val gridColor = Color.White.copy(alpha = 0.28f)
-        for (i in 1..2) {
-            val x = w * i / 3f
-            val y = h * i / 3f
-            drawLine(gridColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1.dp.toPx())
-            drawLine(gridColor, Offset(0f, y), Offset(w, y), strokeWidth = 1.dp.toPx())
+        if (trackedQuadNorm == null || trackedQuadNorm.size != 4) {
+            // Subtle open-viewport ambient corner marks (wide, unobtrusive — NOT a mandatory box)
+            val padX = w * 0.11f
+            val topY = h * 0.20f
+            val botY = h * 0.68f
+            val tick = 18.dp.toPx()
+            val ambient = Color.White.copy(alpha = 0.22f)
+            val stroke = 2.dp.toPx()
+
+            fun cornerTick(x: Float, y: Float, dx: Float, dy: Float) {
+                drawLine(ambient, Offset(x, y), Offset(x + dx, y), strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(ambient, Offset(x, y), Offset(x, y + dy), strokeWidth = stroke, cap = StrokeCap.Round)
+            }
+            cornerTick(padX, topY, tick, tick)
+            cornerTick(w - padX, topY, -tick, tick)
+            cornerTick(w - padX, botY, -tick, -tick)
+            cornerTick(padX, botY, tick, -tick)
+            return@Canvas
         }
 
-        // Four outer corner alignment brackets
-        fun bracket(x: Float, y: Float, dx: Float, dy: Float) {
-            drawLine(bracketColor, Offset(x, y), Offset(x + dx, y), strokeWidth = stroke, cap = StrokeCap.Round)
-            drawLine(bracketColor, Offset(x, y), Offset(x, y + dy), strokeWidth = stroke, cap = StrokeCap.Round)
-        }
-        bracket(0f, 0f, cornerLen, cornerLen)
-        bracket(w, 0f, -cornerLen, cornerLen)
-        bracket(w, h, -cornerLen, -cornerLen)
-        bracket(0f, h, cornerLen, -cornerLen)
+        val pts = trackedQuadNorm.map { Offset(it.x * w, it.y * h) }
+        val pt2ds = pts.map { Pt2D(it.x.toDouble(), it.y.toDouble()) }
 
-        if (holdProgress > 0.05f) {
+        // 1. Subtle translucent highlight inside the tracked cube face
+        val quadPath = Path().apply {
+            moveTo(pts[0].x, pts[0].y)
+            lineTo(pts[1].x, pts[1].y)
+            lineTo(pts[2].x, pts[2].y)
+            lineTo(pts[3].x, pts[3].y)
+            close()
+        }
+        drawPath(path = quadPath, color = accentColor.copy(alpha = 0.08f))
+
+        // 2. Perspective-accurate 3x3 internal sticker grid projected through the tracked homography
+        val gridLines = ProjectiveTransform.perspectiveGridLines(pt2ds)
+        val gridColor = Color.White.copy(alpha = 0.42f)
+        val gridStroke = 1.2.dp.toPx()
+        for ((a, b) in gridLines) {
             drawLine(
-                color = CubeGuideColors.SuccessGreen,
-                start = Offset(0f, h + 8.dp.toPx()),
-                end = Offset(w * holdProgress, h + 8.dp.toPx()),
-                strokeWidth = 3.dp.toPx(),
+                color = gridColor,
+                start = Offset(a.x.toFloat(), a.y.toFloat()),
+                end = Offset(b.x.toFloat(), b.y.toFloat()),
+                strokeWidth = gridStroke
+            )
+        }
+
+        // 3. Clean outer perimeter outline hugging the physical cube
+        drawPath(
+            path = quadPath,
+            color = accentColor.copy(alpha = 0.85f),
+            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+
+        // 4. Perspective-aligned luminous corner brackets along each detected cube corner
+        val bracketStroke = 4.dp.toPx()
+        for (i in 0 until 4) {
+            val prev = pts[(i + 3) % 4]
+            val curr = pts[i]
+            val next = pts[(i + 1) % 4]
+            val dPrev = Offset(prev.x - curr.x, prev.y - curr.y)
+            val dNext = Offset(next.x - curr.x, next.y - curr.y)
+            val lenPrev = hypot(dPrev.x.toDouble(), dPrev.y.toDouble()).toFloat().coerceAtLeast(1f)
+            val lenNext = hypot(dNext.x.toDouble(), dNext.y.toDouble()).toFloat().coerceAtLeast(1f)
+            val armPrev = (lenPrev * 0.22f).coerceIn(10.dp.toPx(), 28.dp.toPx())
+            val armNext = (lenNext * 0.22f).coerceIn(10.dp.toPx(), 28.dp.toPx())
+
+            drawLine(
+                color = accentColor,
+                start = curr,
+                end = Offset(curr.x + dPrev.x / lenPrev * armPrev, curr.y + dPrev.y / lenPrev * armPrev),
+                strokeWidth = bracketStroke,
                 cap = StrokeCap.Round
             )
+            drawLine(
+                color = accentColor,
+                start = curr,
+                end = Offset(curr.x + dNext.x / lenNext * armNext, curr.y + dNext.y / lenNext * armNext),
+                strokeWidth = bracketStroke,
+                cap = StrokeCap.Round
+            )
+        }
+
+        // 5. Perimeter progress trace directly around the detected cube edges while stabilizing
+        val clampedProg = holdProgress.coerceIn(0f, 1f)
+        if (clampedProg > 0.04f) {
+            val edgeLengths = FloatArray(4) { i ->
+                val a = pts[i]; val b = pts[(i + 1) % 4]
+                hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+            }
+            val totalPerimeter = edgeLengths.sum().coerceAtLeast(1f)
+            var remaining = totalPerimeter * clampedProg
+            val progStroke = 4.2.dp.toPx()
+
+            for (i in 0 until 4) {
+                if (remaining <= 0f) break
+                val a = pts[i]
+                val b = pts[(i + 1) % 4]
+                val segLen = edgeLengths[i].coerceAtLeast(1f)
+                val frac = (remaining / segLen).coerceIn(0f, 1f)
+                val endPt = Offset(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
+                drawLine(
+                    color = CubeGuideColors.SuccessGreen,
+                    start = a,
+                    end = endPt,
+                    strokeWidth = progStroke,
+                    cap = StrokeCap.Round
+                )
+                remaining -= segLen
+            }
         }
     }
 }
@@ -736,16 +823,16 @@ private fun CameraPermissionGate(
 private fun scannerStateLabel(state: ScannerState): String = when (state) {
     ScannerState.SEARCHING_FOR_CUBE -> "Searching"
     ScannerState.CUBE_DETECTED -> "Cube Detected"
-    ScannerState.ALIGNING -> "Align Cube"
-    ScannerState.ANALYZING_COLORS -> "Analyzing"
+    ScannerState.ALIGNING -> "Adjust Angle"
+    ScannerState.ANALYZING_COLORS -> "Recognizing"
     ScannerState.LOW_CONFIDENCE -> "Low Confidence"
-    ScannerState.READY_TO_CAPTURE -> "Ready"
+    ScannerState.READY_TO_CAPTURE -> "Recognized"
     ScannerState.CAPTURED -> "Captured"
     ScannerState.WAITING_FOR_NEXT_FACE -> "Next Face"
 }
 
 private fun scanTurnInstruction(face: Face, capturedCount: Int): String = when (face) {
-    Face.F -> if (capturedCount == 0) "Hold the Front face flat inside the guide" else "Show the Front face"
+    Face.F -> if (capturedCount == 0) "Hold your cube anywhere in view — detection is automatic" else "Show the Front face anywhere in view"
     Face.R -> "Rotate cube left 90° to show the Right face"
     Face.B -> "Rotate cube left 90° again to show the Back face"
     Face.L -> "Rotate cube left 90° again to show the Left face"

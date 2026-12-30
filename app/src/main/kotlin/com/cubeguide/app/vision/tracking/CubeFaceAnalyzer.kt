@@ -1,14 +1,17 @@
 package com.cubeguide.app.vision.tracking
 
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import com.cubeguide.app.model.Face
-import com.cubeguide.app.vision.camera.NormalizedRect
+import com.cubeguide.app.vision.camera.PixelRect
 import com.cubeguide.app.vision.camera.PreviewToAnalysisMapper
+import com.cubeguide.app.vision.camera.VisibleAnalysisBounds
 import com.cubeguide.app.vision.color.CieLab
 import com.cubeguide.app.vision.color.ColorCalibrationConfig
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
@@ -19,15 +22,21 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * OpenCV camera-frame front-end feeding CubeScanPipeline (strict 5-gate detection & verification).
+ * Full-Frame Automatic OpenCV Rubik's Cube Analyzer & Tracker feeding CubeScanPipeline.
  *
- * Key guarantees:
- * - Coordinates are synchronized with CameraX PreviewView's FILL_CENTER viewport via PreviewToAnalysisMapper.
- * - Uses multi-cue outer quadrilateral detection (luminance Canny + multi-channel RGB/chroma edge map
- *   for stickerless speedcubes) with strict convexity verification.
- * - NEVER falls back to sampling an empty reticle when no credible cube face quad is detected!
+ * Architectural guarantees:
+ * - ZERO fixed reticle / center-box dependency: searches the ENTIRE visible camera viewport.
+ * - Multi-cue & multi-scale OpenCV candidate extraction (luminance Canny + RGB/HSV-saturation Canny
+ *   + adaptive Gaussian threshold + RETR_LIST nested contours + 3x3 sticker-cluster lattice grouping)
+ *   detects stickered and stickerless cubes at any position, rotation, tilt, or readable distance.
+ * - Two-tier adaptive tracking via FullFrameQuadTracker: fast motion-compensated ROI when locked,
+ *   immediate automatic fallback to full-frame search on miss or periodic refresh.
+ * - Synchronizes detected quad coordinates to PreviewView via PreviewToAnalysisMapper so the
+ *   dynamic overlay polygon hugs the physical cube under FILL_CENTER scaling.
+ * - Falls back cleanly to pure-Kotlin FullFrameCubeLocator if OpenCV native libs fail to initialize.
  */
 class CubeFaceAnalyzer(
     autoHoldMs: Long = 460L,
@@ -35,27 +44,35 @@ class CubeFaceAnalyzer(
 ) {
     private val yuvConverter = CameraYuvConverter()
     private val pipeline = CubeScanPipeline(autoHoldMs = autoHoldMs, colorConfig = colorConfig)
+    private val tracker = FullFrameQuadTracker()
+    private val kotlinFallbackLocator = FullFrameCubeLocator()
+
     private val warpedPatch = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
     private val blurredPatch = Mat(CubeScanPipeline.PATCH_SIZE, CubeScanPipeline.PATCH_SIZE, CvType.CV_8UC3)
-    private val patchRgbBytes = ByteArray(CubeScanPipeline.PATCH_SIZE * CubeScanPipeline.PATCH_SIZE * 3)
+    private var fullFrameRgbScratch = ByteArray(0)
 
     private var lastAnalyzedMs: Long = 0L
+    private var lastLogMs: Long = 0L
+    private var lastLoggedState: ScannerState? = null
 
     @Volatile var previewWidth: Int = 0
     @Volatile var previewHeight: Int = 0
-    @Volatile var guideNormRect: NormalizedRect = NormalizedRect.DEFAULT_CENTER_GUIDE
 
-    fun updatePreviewGeometry(width: Int, height: Int, normGuide: NormalizedRect) {
+    fun updatePreviewViewport(width: Int, height: Int) {
         previewWidth = width
         previewHeight = height
-        guideNormRect = normGuide
     }
 
     fun setTargetFace(face: Face, requireTransitionFromPrevious: Boolean = false) {
         pipeline.setTargetFace(face, requireTransitionFromPrevious, System.currentTimeMillis())
     }
 
+    fun removeCapturedFace(face: Face) {
+        pipeline.removeCapturedFace(face)
+    }
+
     fun resetHold() {
+        tracker.reset()
         pipeline.resetAll()
     }
 
@@ -65,13 +82,16 @@ class CubeFaceAnalyzer(
 
     fun analyzeFrame(
         image: ImageProxy,
-        minIntervalMs: Long = 50L
+        minIntervalMs: Long = 45L,
+        maxCandidates: Int = 6
     ): ScanFrameFeedback? {
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastAnalyzedMs < minIntervalMs) return null
         lastAnalyzedMs = nowMs
 
-        if (!OpenCvInitializer.ensureInitialized()) return null
+        val t0 = System.nanoTime()
+        val openCvReady = OpenCvInitializer.ensureInitialized()
+        if (!openCvReady) return null
 
         val step = if (image.width >= 1000 || image.height >= 1000) 2 else 1
         val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return null
@@ -79,175 +99,503 @@ class CubeFaceAnalyzer(
         val h = rgb.rows()
         if (w < 120 || h < 120) return null
 
-        // Map exact on-screen reticle rectangle into upright ImageAnalysis pixel space
-        val guideRect = PreviewToAnalysisMapper.mapPreviewRectToAnalysis(
-            previewWidth = previewWidth,
-            previewHeight = previewHeight,
-            analysisWidth = w,
-            analysisHeight = h,
-            previewNormRect = guideNormRect
-        )
-        val searchRect = PreviewToAnalysisMapper.expandClamped(guideRect, 0.25f, w, h)
-        val roi = Mat(rgb, Rect(searchRect.x, searchRect.y, searchRect.width, searchRect.height))
-        val detectedLocal = detectBestFaceQuad(roi)
-        roi.release()
+        val pW = previewWidth
+        val pH = previewHeight
+        val visibleBounds: VisibleAnalysisBounds? = if (pW > 0 && pH > 0) {
+            PreviewToAnalysisMapper.visibleAnalysisBounds(pW, pH, w, h)
+        } else {
+            null
+        }
+        val fullVisibleRect = visibleBounds?.toPixelRect(w, h) ?: PixelRect(0, 0, w, h)
 
-        if (detectedLocal == null) {
-            // STRICT GATE 1: Never sample an empty reticle!
-            return pipeline.processFrame(quad = null, warpedPatch = null, nowMs = nowMs)
+        val plan = tracker.nextSearchPlan(w, h, visibleBounds, nowMs)
+        var usedRoi = !plan.isFullFrame
+
+        var rawQuads = detectCandidatesInRect(
+            fullRgb = rgb,
+            searchRect = plan.searchRoi,
+            maxCandidates = maxCandidates,
+            tracker = tracker,
+            nowMs = nowMs
+        )
+
+        // When stably tracking, include the motion-predicted quad as a live-verified candidate
+        // so single-frame edge ripples on stickerless cubes NEVER cause flicker or reset holdProgress.
+        // Every pixel is STILL strictly verified by Gate 1-4 (blank walls/removed cubes fail Gate 2 instantly!).
+        val predicted = plan.predictedCorners
+        if (usedRoi && predicted != null && predicted.size == 4) {
+            val alreadyNear = rawQuads.any {
+                ProjectiveTransform.quadBoundsOverlapRatio(it.corners, predicted) > 0.80
+            }
+            if (!alreadyNear) {
+                rawQuads = rawQuads + RawQuadCandidate(
+                    corners = predicted,
+                    priorScore = 0.25,
+                    source = "tracker-predicted"
+                )
+            }
         }
 
-        val fullPts = Array(4) { i ->
-            Point(
-                detectedLocal[i].x + searchRect.x,
-                detectedLocal[i].y + searchRect.y
+        var faceCandidates = warpOpenCvCandidates(rgb, rawQuads, visibleBounds)
+        var evaluatedAnyValid = hasVerifiedCandidate(faceCandidates)
+
+        // If fast ROI tracking found no Gate 1+2 verified cube, immediately run full-frame search!
+        if (usedRoi && !evaluatedAnyValid) {
+            rawQuads = detectCandidatesInRect(
+                fullRgb = rgb,
+                searchRect = fullVisibleRect,
+                maxCandidates = maxCandidates,
+                tracker = tracker,
+                nowMs = nowMs
+            )
+            faceCandidates = warpOpenCvCandidates(rgb, rawQuads, visibleBounds)
+            evaluatedAnyValid = hasVerifiedCandidate(faceCandidates)
+            usedRoi = false
+        }
+
+        // Secondary sticker-cluster backup when OpenCV edge contours miss a low-contrast
+        // stickerless cube against a matching/cluttered background (search ROI first when tracking!)
+        if (!evaluatedAnyValid) {
+            val needed = w * h * 3
+            if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
+            rgb.get(0, 0, fullFrameRgbScratch)
+            val patchFrame = PatchRgb(w, h, fullFrameRgbScratch)
+            val clusterQuads = kotlinFallbackLocator.findCandidates(
+                frame = patchFrame,
+                searchRect = fullVisibleRect,
+                maxCandidates = 4,
+                tracker = tracker,
+                nowMs = nowMs
+            )
+            if (clusterQuads.isNotEmpty()) {
+                val extra = warpOpenCvCandidates(rgb, clusterQuads, visibleBounds)
+                faceCandidates = faceCandidates + extra
+            }
+        }
+
+        val fb = pipeline.processCandidates(
+            candidates = faceCandidates,
+            nowMs = nowMs,
+            tracker = tracker,
+            isUsingRoiTracking = usedRoi
+        )
+
+        val previewNormQuad = fb.trackedQuadAnalysisPx?.map { pt ->
+            PreviewToAnalysisMapper.mapAnalysisPointToPreview(
+                xPx = pt.x,
+                yPx = pt.y,
+                previewWidth = pW,
+                previewHeight = pH,
+                analysisWidth = w,
+                analysisHeight = h
             )
         }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        if (fb.scannerState != lastLoggedState || (nowMs - lastLogMs) >= 500L) {
+            lastLoggedState = fb.scannerState
+            lastLogMs = nowMs
+            val gm = fb.gridMetrics
+            val g = fb.gateReport
+            val quadStr = fb.trackedQuadAnalysisPx?.let { q ->
+                val cx = (q.sumOf { it.x } * 0.25).roundToInt()
+                val cy = (q.sumOf { it.y } * 0.25).roundToInt()
+                val side = ProjectiveTransform.averageSideLength(q).roundToInt()
+                "quad=($cx,$cy,s=$side)"
+            } ?: "quad=none"
+            Log.i(
+                TAG,
+                "state=${fb.scannerState} ms=${"%.1f".format(elapsedMs)} frame=${w}x${h} pv=${pW}x${pH} " +
+                    "cands=${faceCandidates.size} roi=$usedRoi $quadStr " +
+                    "gates=[1p=${g.gate1Presence},1a=${g.gate1Aligned},2g=${g.gate2Grid},3c=${g.gate3Colors},4q=${g.gate4Quality}] " +
+                    "grid=${gm?.validBoundaries ?: -1}/12 std=${"%.1f".format(gm?.meanCoreLabStd ?: -1.0)} " +
+                    "sharp=${"%.1f".format(fb.sharpnessScore)} glare=${"%.2f".format(fb.glareRatios.maxOrNull() ?: 0f)} " +
+                    "hold=${"%.2f".format(fb.holdProgress)} reason=${g.primaryReason}"
+            )
+        }
+        return fb.copy(
+            trackedQuadPreviewNorm = previewNormQuad,
+            processingTimeMs = elapsedMs
+        )
+    }
 
-        // Perspective warp to canonical 300x300 RGB patch
+    private fun hasVerifiedCandidate(candidates: List<FaceCandidate>): Boolean {
+        for (cand in candidates) {
+            val ev = cand.cachedEval ?: pipeline.evaluateCandidateStatic(cand.quad, cand.warpedPatch).also {
+                cand.cachedEval = it
+            }
+            if (ev.presenceOk && ev.grid.passed) return true
+        }
+        return false
+    }
+
+    private fun detectCandidatesInRect(
+        fullRgb: Mat,
+        searchRect: PixelRect,
+        maxCandidates: Int,
+        tracker: FullFrameQuadTracker,
+        nowMs: Long
+    ): List<RawQuadCandidate> {
+        val rx = searchRect.x.coerceIn(0, fullRgb.cols() - 1)
+        val ry = searchRect.y.coerceIn(0, fullRgb.rows() - 1)
+        val rw = searchRect.width.coerceIn(1, fullRgb.cols() - rx)
+        val rh = searchRect.height.coerceIn(1, fullRgb.rows() - ry)
+        if (rw < 64 || rh < 64) return emptyList()
+
+        val roi = Mat(fullRgb, Rect(rx, ry, rw, rh))
+        val localQuads = try {
+            detectCandidateFaceQuads(
+                roiRgb = roi,
+                fullFrameArea = fullRgb.cols().toDouble() * fullRgb.rows().toDouble(),
+                maxCandidates = maxCandidates + 4
+            )
+        } finally {
+            roi.release()
+        }
+
+        if (localQuads.isEmpty()) return emptyList()
+
+        val shifted = localQuads.map { cand ->
+            val globalCorners = cand.corners.map { Pt2D(it.x + rx, it.y + ry) }
+            val ordered = ProjectiveTransform.orderQuadClockwise(globalCorners, tracker.lastRawCorners)
+            val cont = tracker.spatialContinuityScore(ordered, nowMs)
+            cand.copy(corners = ordered, priorScore = cand.priorScore + cont * 0.45)
+        }.sortedByDescending { it.priorScore }
+
+        return deduplicateQuads(shifted, maxCandidates)
+    }
+
+    private fun warpOpenCvCandidates(
+        fullRgb: Mat,
+        rawCandidates: List<RawQuadCandidate>,
+        visibleBounds: VisibleAnalysisBounds?
+    ): List<FaceCandidate> {
         val pSize = CubeScanPipeline.PATCH_SIZE
-        val srcMat = MatOfPoint2f(*fullPts)
         val dstMat = MatOfPoint2f(
             Point(0.0, 0.0),
             Point(pSize - 1.0, 0.0),
             Point(pSize - 1.0, pSize - 1.0),
             Point(0.0, pSize - 1.0)
         )
-        val homography = Imgproc.getPerspectiveTransform(srcMat, dstMat)
-        Imgproc.warpPerspective(rgb, warpedPatch, homography, Size(pSize.toDouble(), pSize.toDouble()))
-        srcMat.release()
-        dstMat.release()
-        homography.release()
+        val out = ArrayList<FaceCandidate>(rawCandidates.size)
+        try {
+            for (raw in rawCandidates) {
+                val srcPts = Array(4) { i -> Point(raw.corners[i].x, raw.corners[i].y) }
+                val srcMat = MatOfPoint2f(*srcPts)
+                val homography = Imgproc.getPerspectiveTransform(srcMat, dstMat)
+                Imgproc.warpPerspective(fullRgb, warpedPatch, homography, Size(pSize.toDouble(), pSize.toDouble()))
+                srcMat.release()
+                homography.release()
 
-        // Mild 3x3 median blur suppresses sensor salt-and-pepper noise without washing out sticker seams
-        Imgproc.medianBlur(warpedPatch, blurredPatch, 3)
-        blurredPatch.get(0, 0, patchRgbBytes)
+                Imgproc.medianBlur(warpedPatch, blurredPatch, 3)
+                val bytes = ByteArray(pSize * pSize * 3)
+                blurredPatch.get(0, 0, bytes)
 
-        val quadGeo = QuadGeometry(
-            corners = fullPts.map { Pt2D(it.x, it.y) },
-            isConvex = true,
-            frameWidth = w,
-            frameHeight = h,
-            guideRect = guideRect
-        )
-        val patchObj = PatchRgb(pSize, pSize, patchRgbBytes)
-        return pipeline.processFrame(quad = quadGeo, warpedPatch = patchObj, nowMs = nowMs)
+                val quad = QuadGeometry(
+                    corners = raw.corners,
+                    isConvex = ProjectiveTransform.isStrictlyConvexQuad(raw.corners),
+                    frameWidth = fullRgb.cols(),
+                    frameHeight = fullRgb.rows(),
+                    visibleBounds = visibleBounds
+                )
+                out.add(
+                    FaceCandidate(
+                        quad = quad,
+                        warpedPatch = PatchRgb(pSize, pSize, bytes),
+                        detectorPriorScore = raw.priorScore
+                    )
+                )
+            }
+        } finally {
+            dstMat.release()
+        }
+        return out
     }
 
     fun release() {
         yuvConverter.release()
         warpedPatch.release()
         blurredPatch.release()
+        fullFrameRgbScratch = ByteArray(0)
     }
 
     companion object {
+        private const val TAG = "CubeGuideScan"
+
         /**
-         * Multi-cue OpenCV outer quadrilateral detector supporting both traditional stickered
-         * and stickerless cubes. Combines luminance edges and per-channel RGB chroma edges,
-         * strictly enforcing convexity, area bounds, aspect ratio, and edge symmetry.
-         * Returns 4 corners ordered clockwise [TL, TR, BR, BL] in `roiRgb` coordinates, or null.
+         * Full-frame multi-cue, multi-scale OpenCV quadrilateral + sticker-cluster candidate finder.
+         *
+         * Key upgrades over the legacy single-box detector:
+         * - Uses `RETR_LIST` instead of `RETR_EXTERNAL` so cubes sitting inside monitor frames,
+         *   desks, windows, or hands are never swallowed by an enclosing contour.
+         * - Combines luminance Canny, per-channel RGB + HSV-Saturation Canny (stickerless faces),
+         *   and adaptive Gaussian threshold (stickered borders under shadows).
+         * - Includes a 3x3 sticker-contour cluster pathway that groups 5..12 small square sticker
+         *   contours into their convex-hull face quad even if the outer cube boundary blends into
+         *   a background wall or desk.
+         * - Supports perspective trapezoids (aspect 0.48..2.08, edge symmetry >= 0.50, arbitrary 0-360°).
          */
-        internal fun detectBestFaceQuad(roiRgb: Mat): Array<Point>? {
+        internal fun detectCandidateFaceQuads(
+            roiRgb: Mat,
+            fullFrameArea: Double = roiRgb.cols().toDouble() * roiRgb.rows().toDouble(),
+            maxCandidates: Int = 10
+        ): List<RawQuadCandidate> {
+            val candidates = ArrayList<RawQuadCandidate>(20)
+            extractAtScale(roiRgb, scaleBack = 1.0, fullFrameArea = fullFrameArea, out = candidates)
+
+            // Multi-scale 0.5x pass only on larger inputs (>480px); 360x640 is already 2x subsampled
+            if (roiRgb.cols() >= 480 && roiRgb.rows() >= 480) {
+                val half = Mat()
+                try {
+                    Imgproc.resize(roiRgb, half, Size(roiRgb.cols() * 0.5, roiRgb.rows() * 0.5), 0.0, 0.0, Imgproc.INTER_AREA)
+                    extractAtScale(half, scaleBack = 2.0, fullFrameArea = fullFrameArea, out = candidates)
+                } finally {
+                    half.release()
+                }
+            }
+
+            if (candidates.isEmpty()) return emptyList()
+            return deduplicateQuads(candidates.sortedByDescending { it.priorScore }, maxCandidates)
+        }
+
+        private fun extractAtScale(
+            imgRgb: Mat,
+            scaleBack: Double,
+            fullFrameArea: Double,
+            out: MutableList<RawQuadCandidate>
+        ) {
             val gray = Mat()
+            val hsv = Mat()
             val blurred = Mat()
             val edgesGray = Mat()
+            val adaptiveEdges = Mat()
             val channels = ArrayList<Mat>(3)
-            val edgeCombined = Mat.zeros(roiRgb.size(), CvType.CV_8UC1)
+            val hsvChannels = ArrayList<Mat>(3)
+            val edgeCombined = Mat.zeros(imgRgb.size(), CvType.CV_8UC1)
             val closed = Mat()
             val hierarchy = Mat()
             val contours = ArrayList<MatOfPoint>()
+            val stickerContours = ArrayList<MatOfPoint>()
 
             try {
-                // Pathway A: Luminance Canny
-                Imgproc.cvtColor(roiRgb, gray, Imgproc.COLOR_RGB2GRAY)
+                // Pathway A: Luminance Canny + Adaptive Threshold (stickered black borders under shadows)
+                Imgproc.cvtColor(imgRgb, gray, Imgproc.COLOR_RGB2GRAY)
                 Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
-                Imgproc.Canny(blurred, edgesGray, 35.0, 110.0)
+                Imgproc.Canny(blurred, edgesGray, 30.0, 100.0)
                 edgesGray.copyTo(edgeCombined)
 
-                // Pathway B: Per-channel color Canny (catches stickerless tile boundaries with equal luminance)
-                Core.split(roiRgb, channels)
+                Imgproc.adaptiveThreshold(
+                    blurred,
+                    adaptiveEdges,
+                    255.0,
+                    Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                    Imgproc.THRESH_BINARY_INV,
+                    15,
+                    5.0
+                )
+
+                // Pathway B: Per-channel RGB + HSV Saturation Canny (catches equal-luma stickerless boundaries)
+                Core.split(imgRgb, channels)
                 val chBlur = Mat()
                 val chEdge = Mat()
                 for (ch in channels) {
                     Imgproc.GaussianBlur(ch, chBlur, Size(5.0, 5.0), 0.0)
-                    Imgproc.Canny(chBlur, chEdge, 40.0, 120.0)
+                    Imgproc.Canny(chBlur, chEdge, 35.0, 110.0)
+                    Core.bitwise_or(edgeCombined, chEdge, edgeCombined)
+                }
+                Imgproc.cvtColor(imgRgb, hsv, Imgproc.COLOR_RGB2HSV)
+                Core.split(hsv, hsvChannels)
+                if (hsvChannels.size >= 2) {
+                    Imgproc.GaussianBlur(hsvChannels[1], chBlur, Size(5.0, 5.0), 0.0)
+                    Imgproc.Canny(chBlur, chEdge, 35.0, 110.0)
                     Core.bitwise_or(edgeCombined, chEdge, edgeCombined)
                 }
                 chBlur.release()
                 chEdge.release()
 
-                val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+                val kSize = if (scaleBack > 1.5) 3.0 else 5.0
+                val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kSize, kSize))
                 Imgproc.morphologyEx(edgeCombined, closed, Imgproc.MORPH_CLOSE, kernel)
                 kernel.release()
 
-                Imgproc.findContours(closed, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-                val roiArea = roiRgb.cols().toDouble() * roiRgb.rows().toDouble()
-                var bestQuad: Array<Point>? = null
-                var bestScore = 0.0
+                // RETR_LIST finds cubes nested inside monitors, desks, tables, or hands!
+                Imgproc.findContours(closed, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+                val adaptiveContours = ArrayList<MatOfPoint>()
+                val adaptiveHier = Mat()
+                Imgproc.findContours(adaptiveEdges, adaptiveContours, adaptiveHier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+                adaptiveHier.release()
+                contours.addAll(adaptiveContours)
+
+                val areaScale = scaleBack * scaleBack
+                val minFaceArea = fullFrameArea * 0.012 / areaScale
+                val maxFaceArea = fullFrameArea * 0.85 / areaScale
+                val minStickerArea = fullFrameArea * 0.00055 / areaScale
+                val maxStickerArea = fullFrameArea * 0.075 / areaScale
 
                 for (contour in contours) {
                     val area = Imgproc.contourArea(contour)
-                    if (area < roiArea * 0.14 || area > roiArea * 0.94) continue
+                    if (area < minStickerArea || area > maxFaceArea) continue
 
                     val c2f = MatOfPoint2f(*contour.toArray())
                     val peri = Imgproc.arcLength(c2f, true)
                     val approx = MatOfPoint2f()
                     Imgproc.approxPolyDP(c2f, approx, 0.032 * peri, true)
-                    val pts = approx.toArray()
+                    var pts = approx.toArray()
+
+                    // Convex-hull fallback for slightly rounded speedcube corners (5-6 vertices -> 4 corners)
+                    if (pts.size in 5..8 && area >= minFaceArea) {
+                        val hullIdx = MatOfInt()
+                        Imgproc.convexHull(contour, hullIdx)
+                        val cArr = contour.toArray()
+                        val hullPts = hullIdx.toArray().map { Pt2D(cArr[it].x, cArr[it].y) }
+                        hullIdx.release()
+                        val simplified = FullFrameCubeLocator.simplifyConvexHullToQuad(hullPts)
+                        if (simplified != null) {
+                            pts = Array(4) { i -> Point(simplified[i].x, simplified[i].y) }
+                        }
+                    }
                     c2f.release()
                     approx.release()
 
                     if (pts.size != 4) continue
+                    val ptList = pts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) }
+                    val ordered = ProjectiveTransform.orderQuadClockwise(ptList)
+                    if (!ProjectiveTransform.isStrictlyConvexQuad(ordered)) continue
 
-                    // Strict convexity check
-                    val quadInt = MatOfPoint(*pts)
-                    val isConvex = Imgproc.isContourConvex(quadInt)
-                    quadInt.release()
-                    if (!isConvex) continue
-
-                    val ordered = orderQuadClockwise(pts)
-                    val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
-                    val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
-                    val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
-                    val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
-
-                    val avgW = 0.5 * (topW + botW)
-                    val avgH = 0.5 * (leftH + rightH)
-                    if (avgW < 40.0 || avgH < 40.0) continue
-
-                    val aspect = avgW / avgH
-                    val symW = min(topW, botW) / max(topW, botW)
-                    val symH = min(leftH, rightH) / max(leftH, rightH)
-                    if (aspect !in 0.72..1.38 || symW < 0.74 || symH < 0.74) continue
-
-                    val squareness = 1.0 - abs(1.0 - aspect)
-                    val score = (area / roiArea) * squareness * symW * symH
-                    if (score > bestScore) {
-                        bestScore = score
-                        bestQuad = ordered
+                    // Collect small square sticker contours for Pathway C cluster grouping
+                    if (area in minStickerArea..maxStickerArea && scaleBack <= 1.5) {
+                        val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+                        val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+                        val sAspect = topW / leftH.coerceAtLeast(1.0)
+                        if (sAspect in 0.55..1.85 && topW >= 12.0 && leftH >= 12.0) {
+                            stickerContours.add(contour)
+                        }
                     }
+
+                    if (area < minFaceArea) continue
+                    val score = scorePerspectiveQuad(ordered, fullFrameArea) ?: continue
+                    out.add(RawQuadCandidate(ordered, priorScore = score, source = "opencv-contour"))
                 }
-                return bestQuad
+
+                // Pathway C: Group 5..12 small square sticker contours into their 3x3 face quad!
+                if (stickerContours.size in 5..120 && scaleBack <= 1.5) {
+                    extractOpenCvStickerClusterQuads(stickerContours, fullFrameArea, out)
+                }
             } finally {
                 contours.forEach { it.release() }
                 channels.forEach { it.release() }
+                hsvChannels.forEach { it.release() }
                 gray.release()
+                hsv.release()
                 blurred.release()
                 edgesGray.release()
+                adaptiveEdges.release()
                 edgeCombined.release()
                 closed.release()
                 hierarchy.release()
             }
         }
 
-        internal fun orderQuadClockwise(pts: Array<Point>): Array<Point> {
-            val sortedBySum = pts.sortedBy { it.x + it.y }
-            val tl = sortedBySum.first()
-            val br = sortedBySum.last()
-            val remaining = pts.filter { it !== tl && it !== br }
-            val tr = remaining.maxBy { it.x - it.y }
-            val bl = remaining.minBy { it.x - it.y }
-            return arrayOf(tl, tr, br, bl)
+        private fun extractOpenCvStickerClusterQuads(
+            stickerContours: List<MatOfPoint>,
+            fullFrameArea: Double,
+            out: MutableList<RawQuadCandidate>
+        ) {
+            data class SBox(val cx: Double, val cy: Double, val side: Double, val pts: List<Pt2D>)
+            val boxes = ArrayList<SBox>(stickerContours.size)
+            for (c in stickerContours) {
+                val r = Imgproc.boundingRect(c)
+                val side = 0.5 * (r.width + r.height)
+                if (side < 12.0) continue
+                val pts = c.toArray().map { Pt2D(it.x, it.y) }
+                boxes.add(SBox(r.x + r.width * 0.5, r.y + r.height * 0.5, side, pts))
+            }
+            val used = BooleanArray(boxes.size)
+            for (i in boxes.indices) {
+                if (used[i]) continue
+                val cluster = ArrayList<SBox>(12)
+                val q = ArrayDeque<Int>()
+                q.add(i); used[i] = true
+                while (q.isNotEmpty()) {
+                    val cur = q.removeFirst()
+                    val a = boxes[cur]
+                    cluster.add(a)
+                    for (j in boxes.indices) {
+                        if (used[j]) continue
+                        val b = boxes[j]
+                        val ratio = min(a.side, b.side) / max(a.side, b.side)
+                        if (ratio < 0.55) continue
+                        val dist = hypot(a.cx - b.cx, a.cy - b.cy)
+                        if (dist <= max(a.side, b.side) * 1.75) {
+                            used[j] = true
+                            q.add(j)
+                        }
+                    }
+                }
+                if (cluster.size !in 5..12) continue
+                val allPts = ArrayList<Pt2D>(cluster.size * 8)
+                for (b in cluster) allPts.addAll(b.pts)
+                val hull = FullFrameCubeLocator.convexHull(allPts)
+                val quad = FullFrameCubeLocator.simplifyConvexHullToQuad(hull) ?: continue
+                val ordered = ProjectiveTransform.orderQuadClockwise(quad)
+                val cx = ordered.sumOf { it.x } * 0.25
+                val cy = ordered.sumOf { it.y } * 0.25
+                val expanded = ordered.map { Pt2D(cx + (it.x - cx) * 1.05, cy + (it.y - cy) * 1.05) }
+                val score = scorePerspectiveQuad(expanded, fullFrameArea) ?: continue
+                out.add(RawQuadCandidate(expanded, priorScore = score + 0.35, source = "opencv-sticker-cluster"))
+            }
+        }
+
+        private fun scorePerspectiveQuad(ordered: List<Pt2D>, fullFrameArea: Double): Double? {
+            val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+            val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
+            val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+            val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
+
+            val minEdge = min(min(topW, botW), min(leftH, rightH))
+            if (minEdge < 36.0) return null
+
+            val avgW = 0.5 * (topW + botW)
+            val avgH = 0.5 * (leftH + rightH)
+            val aspect = avgW / avgH.coerceAtLeast(1.0)
+            val symW = min(topW, botW) / max(topW, botW).coerceAtLeast(1.0)
+            val symH = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1.0)
+            if (aspect !in 0.48..2.08 || symW < 0.50 || symH < 0.50) return null
+
+            var area = 0.0
+            for (i in 0 until 4) {
+                val a = ordered[i]; val b = ordered[(i + 1) % 4]
+                area += (a.x * b.y - b.x * a.y)
+            }
+            val areaFrac = abs(area) * 0.5 / fullFrameArea.coerceAtLeast(1.0)
+            if (areaFrac < 0.012 || areaFrac > 0.86) return null
+
+            val regularity = (1.0 - abs(1.0 - aspect).coerceAtMost(0.8)) * symW * symH
+            val sizePreference = if (areaFrac in 0.03..0.48) 1.0 else 0.75
+            return (regularity * 0.7 + sizePreference * 0.3).coerceIn(0.1, 1.0)
+        }
+
+        private fun deduplicateQuads(sorted: List<RawQuadCandidate>, maxCount: Int): List<RawQuadCandidate> {
+            val kept = ArrayList<RawQuadCandidate>(maxCount)
+            for (cand in sorted) {
+                if (kept.size >= maxCount) break
+                val dup = kept.any { ex ->
+                    ProjectiveTransform.quadBoundsOverlapRatio(ex.corners, cand.corners) > 0.72
+                }
+                if (!dup) kept.add(cand)
+            }
+            return kept
+        }
+
+        /**
+         * Single-best helper preserved for ArCubeTracker fast path.
+         */
+        internal fun detectBestFaceQuad(
+            roiRgb: Mat,
+            fullFrameArea: Double = roiRgb.cols().toDouble() * roiRgb.rows().toDouble()
+        ): Array<Point>? {
+            val best = detectCandidateFaceQuads(roiRgb, fullFrameArea = fullFrameArea, maxCandidates = 1).firstOrNull()
+                ?: return null
+            return Array(4) { i -> Point(best.corners[i].x, best.corners[i].y) }
         }
 
         /**

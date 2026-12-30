@@ -274,38 +274,78 @@ fun HomeScreen(
 @Composable
 private fun CubeGuideEmblem(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val cx = w / 2f
-        val path = Path().apply {
-            moveTo(cx, h * 0.08f)
-            lineTo(w * 0.90f, h * 0.29f)
-            lineTo(w * 0.90f, h * 0.71f)
-            lineTo(cx, h * 0.92f)
-            lineTo(w * 0.10f, h * 0.71f)
-            lineTo(w * 0.10f, h * 0.29f)
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f
+        val s = minOf(size.width, size.height) * 0.44f
+        // True 30-degree isometric basis vectors
+        val ux = s * 0.8660254f
+        val uy = -s * 0.5f
+        val vx = -ux
+        val vy = uy
+        val wx = 0f
+        val wy = s
+
+        fun iso(a: Float, b: Float, c: Float): Offset =
+            Offset(cx + a * ux + b * vx + c * wx, cy + a * uy + b * vy + c * wy)
+
+        fun drawTile(p0: Offset, p1: Offset, p2: Offset, p3: Offset, color: androidx.compose.ui.graphics.Color) {
+            val tile = Path().apply {
+                moveTo(p0.x, p0.y)
+                lineTo(p1.x, p1.y)
+                lineTo(p2.x, p2.y)
+                lineTo(p3.x, p3.y)
+                close()
+            }
+            drawPath(tile, color = color)
+        }
+
+        // Dark outer body hexagon
+        val body = Path().apply {
+            val verts = listOf(iso(1f, 1f, 0f), iso(1f, 0f, 0f), iso(1f, 0f, 1f), iso(0f, 0f, 1f), iso(0f, 1f, 1f), iso(0f, 1f, 0f))
+            verts.forEachIndexed { idx, p ->
+                val ex = cx + (p.x - cx) * 1.07f
+                val ey = cy + (p.y - cy) * 1.07f
+                if (idx == 0) moveTo(ex, ey) else lineTo(ex, ey)
+            }
             close()
         }
-        drawPath(path, color = CubeGuideColors.Surface2)
-        drawPath(path, color = CubeGuideColors.AccentCyan, style = Stroke(width = 2.2.dp.toPx()))
-        drawLine(
-            color = CubeGuideColors.AccentCyan,
-            start = Offset(cx, h * 0.50f),
-            end = Offset(cx, h * 0.92f),
-            strokeWidth = 1.8.dp.toPx()
-        )
-        drawLine(
-            color = CubeGuideColors.AccentCyan,
-            start = Offset(cx, h * 0.50f),
-            end = Offset(w * 0.90f, h * 0.29f),
-            strokeWidth = 1.8.dp.toPx()
-        )
-        drawLine(
-            color = CubeGuideColors.AccentCyan,
-            start = Offset(cx, h * 0.50f),
-            end = Offset(w * 0.10f, h * 0.29f),
-            strokeWidth = 1.8.dp.toPx()
-        )
+        drawPath(body, color = CubeGuideColors.Surface1)
+        drawPath(body, color = CubeGuideColors.BorderSubtle, style = Stroke(width = 1.dp.toPx()))
+
+        val step = 1f / 3f
+        val gap = 0.055f
+
+        // 3x3 Top face (9 tiles)
+        for (i in 0..2) {
+            for (j in 0..2) {
+                val a0 = i * step + gap; val a1 = (i + 1) * step - gap
+                val b0 = j * step + gap; val b1 = (j + 1) * step - gap
+                val col = when {
+                    i == 1 && j == 0 -> CubeGuideColors.AccentCyan
+                    i == 2 && j == 1 -> CubeGuideColors.SuccessGreen
+                    else -> CubeGuideColors.TextPrimary
+                }
+                drawTile(iso(a0, b0, 0f), iso(a1, b0, 0f), iso(a1, b1, 0f), iso(a0, b1, 0f), col)
+            }
+        }
+        // 3x3 Left face (9 tiles)
+        for (i in 0..2) {
+            for (j in 0..2) {
+                val b0 = i * step + gap; val b1 = (i + 1) * step - gap
+                val c0 = j * step + gap; val c1 = (j + 1) * step - gap
+                val col = if (i == 0 && j == 0) CubeGuideColors.SuccessGreen else CubeGuideColors.AccentCyan
+                drawTile(iso(0f, b0, c0), iso(0f, b1, c0), iso(0f, b1, c1), iso(0f, b0, c1), col)
+            }
+        }
+        // 3x3 Right face (9 tiles)
+        for (i in 0..2) {
+            for (j in 0..2) {
+                val a0 = i * step + gap; val a1 = (i + 1) * step - gap
+                val c0 = j * step + gap; val c1 = (j + 1) * step - gap
+                val col = if (i == 0 && j == 1) CubeGuideColors.WarningAmber else CubeGuideColors.ErrorRed
+                drawTile(iso(a0, 0f, c0), iso(a1, 0f, c0), iso(a1, 0f, c1), iso(a0, 0f, c1), col)
+            }
+        }
     }
 }
 

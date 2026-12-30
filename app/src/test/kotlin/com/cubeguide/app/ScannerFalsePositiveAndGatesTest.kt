@@ -2,7 +2,6 @@ package com.cubeguide.app
 
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.Face
-import com.cubeguide.app.vision.camera.PixelRect
 import com.cubeguide.app.vision.tracking.CubeScanPipeline
 import com.cubeguide.app.vision.tracking.ManualCaptureDecision
 import com.cubeguide.app.vision.tracking.PatchRgb
@@ -20,13 +19,12 @@ import kotlin.random.Random
 /**
  * End-to-end pixel-level regression test suite for Bug 2 (false-positive scanning).
  * Executes the REAL 5-gate CubeScanPipeline on synthetic 300x300 RGB pixel patches across
- * all 12 required scenarios (zero mocked detectors).
+ * all 12 core gate scenarios (zero mocked detectors, zero fixed-reticle assumptions).
  */
 class ScannerFalsePositiveAndGatesTest {
 
     private val frameW = 540
     private val frameH = 960
-    private val guideRect = PixelRect(120, 260, 300, 300)
 
     private fun alignedQuad(): QuadGeometry = QuadGeometry(
         corners = listOf(
@@ -37,8 +35,7 @@ class ScannerFalsePositiveAndGatesTest {
         ),
         isConvex = true,
         frameWidth = frameW,
-        frameHeight = frameH,
-        guideRect = guideRect
+        frameHeight = frameH
     )
 
     private fun colorRgb(c: CubeColor): Triple<Int, Int, Int> = when (c) {
@@ -248,7 +245,7 @@ class ScannerFalsePositiveAndGatesTest {
                 CubeColor.GREEN, CubeColor.RED, CubeColor.BLUE
             )
         )
-        // Top-left corner clipped right against frame edge (x = 1.0 < 4.0 margin)
+        // Top-left corner clipped right against frame edge (x = 1.0 < margin)
         val clippedQuad = QuadGeometry(
             corners = listOf(
                 Pt2D(1.0, 270.0),
@@ -258,15 +255,14 @@ class ScannerFalsePositiveAndGatesTest {
             ),
             isConvex = true,
             frameWidth = frameW,
-            frameHeight = frameH,
-            guideRect = guideRect
+            frameHeight = frameH
         )
         val pipeline = CubeScanPipeline()
         assertZeroAutoCaptureOverWindow(pipeline, clippedQuad, validPatch, "Partial clipped cube")
     }
 
     @Test
-    fun scenario7_incorrectlyAlignedOrTiltedCubeEntersAligningAndNeverCaptures() {
+    fun scenario7_extremeGrazingTiltEntersAligningAndNeverCaptures() {
         val validPatch = renderCubeFacePatch(
             listOf(
                 CubeColor.RED, CubeColor.WHITE, CubeColor.BLUE,
@@ -274,21 +270,20 @@ class ScannerFalsePositiveAndGatesTest {
                 CubeColor.WHITE, CubeColor.RED, CubeColor.GREEN
             )
         )
-        // Cube shifted far off-center from guideRect (center at 390, 620 vs guide center 270, 410)
-        val offCenterQuad = QuadGeometry(
+        // Extreme grazing sliver (aspect ~3.4, far beyond readable 3D perspective tilt)
+        val extremeSliverQuad = QuadGeometry(
             corners = listOf(
-                Pt2D(260.0, 490.0),
-                Pt2D(520.0, 490.0),
-                Pt2D(520.0, 750.0),
-                Pt2D(260.0, 750.0)
+                Pt2D(160.0, 300.0),
+                Pt2D(240.0, 315.0),
+                Pt2D(240.0, 575.0),
+                Pt2D(160.0, 590.0)
             ),
             isConvex = true,
             frameWidth = frameW,
-            frameHeight = frameH,
-            guideRect = guideRect
+            frameHeight = frameH
         )
         val pipeline = CubeScanPipeline()
-        val fb = pipeline.processFrame(offCenterQuad, validPatch, 1000L)
+        val fb = pipeline.processFrame(extremeSliverQuad, validPatch, 1000L)
         assertEquals(ScannerState.ALIGNING, fb.scannerState)
         assertNull(fb.readyObservation)
         assertFalse(fb.canManualCapture)

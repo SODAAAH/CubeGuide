@@ -124,4 +124,40 @@ class CubeFramingAndCoordinateTest {
         // Vertical axis is uncropped: 0.30 * 960 = 288, height = 0.26 * 960 = 250 -> square!
         assertTrue("Mapped guide should stay approximately square in pixel coords (${mapped.width}x${mapped.height})", abs(mapped.width - mapped.height) <= 8)
     }
+
+    @Test
+    fun bidirectionalAnalysisPreviewPointMappingMatchesFillCenterExactInverse() {
+        val configs = listOf(
+            // POCO X6 5G 20:9 portrait preview over 16:9 analysis (horizontal crop)
+            intArrayOf(1220, 2712, 540, 960),
+            // 16:9 preview over 4:3 analysis (vertical crop)
+            intArrayOf(1080, 1920, 600, 800),
+            // Landscape 20:9 preview over 16:9 analysis
+            intArrayOf(2712, 1220, 960, 540),
+            // Exact matching aspect ratio
+            intArrayOf(1080, 1920, 540, 960)
+        )
+
+        for (cfg in configs) {
+            val (pw, ph, aw, ah) = cfg
+            val bounds = PreviewToAnalysisMapper.visibleAnalysisBounds(pw, ph, aw, ah)
+
+            // Visible top-left analysis point must map to Preview (0, 0); bottom-right to (1, 1)
+            val tl = PreviewToAnalysisMapper.mapAnalysisPointToPreview(bounds.leftPx, bounds.topPx, pw, ph, aw, ah)
+            val br = PreviewToAnalysisMapper.mapAnalysisPointToPreview(bounds.rightPx, bounds.bottomPx, pw, ph, aw, ah)
+            assertEquals(0f, tl.x, 1e-4f)
+            assertEquals(0f, tl.y, 1e-4f)
+            assertEquals(1f, br.x, 1e-4f)
+            assertEquals(1f, br.y, 1e-4f)
+
+            // Round-trip arbitrary off-center points (left edge, right edge, top, bottom)
+            val testPoints = listOf(0.08f to 0.12f, 0.92f to 0.18f, 0.15f to 0.86f, 0.84f to 0.82f, 0.50f to 0.50f)
+            for ((u, v) in testPoints) {
+                val (ax, ay) = PreviewToAnalysisMapper.mapPreviewPointToAnalysis(u, v, pw, ph, aw, ah)
+                val back = PreviewToAnalysisMapper.mapAnalysisPointToPreview(ax, ay, pw, ph, aw, ah)
+                assertEquals("Round-trip X mismatch for ${pw}x${ph}/${aw}x${ah}", u, back.x, 1e-4f)
+                assertEquals("Round-trip Y mismatch for ${pw}x${ph}/${aw}x${ah}", v, back.y, 1e-4f)
+            }
+        }
+    }
 }

@@ -132,25 +132,28 @@ class ArCubeTracker {
 
         val intrinsics = rawIntrinsics?.scaledTo(w, h) ?: CameraIntrinsics.defaultFor(w, h)
 
-        // Stage 1 / Stage 2 adaptive search ROI (1.45x expanded crop around last locked box)
+        // Stage 1 / Stage 2 adaptive search ROI (1.45x expanded crop around last locked box;
+        // full-frame search when acquiring with zero artificial center cropping)
         val searchRect = prevQuadBounds?.let { b ->
-            val padX = (b.width * 0.35).toInt().coerceAtLeast(24)
-            val padY = (b.height * 0.35).toInt().coerceAtLeast(24)
+            val padX = (b.width * 0.38).toInt().coerceAtLeast(28)
+            val padY = (b.height * 0.38).toInt().coerceAtLeast(28)
             val x0 = (b.x - padX).coerceAtLeast(0)
             val y0 = (b.y - padY).coerceAtLeast(0)
             val x1 = (b.x + b.width + padX).coerceAtMost(w)
             val y1 = (b.y + b.height + padY).coerceAtMost(h)
             if (x1 - x0 >= 64 && y1 - y0 >= 64) Rect(x0, y0, x1 - x0, y1 - y0) else null
-        } ?: Rect(
-            (w * 0.10).toInt(),
-            (h * 0.10).toInt(),
-            (w * 0.80).toInt(),
-            (h * 0.80).toInt()
-        )
+        } ?: Rect(0, 0, w, h)
 
         val roi = Mat(rgb, searchRect)
-        val localQuad = CubeFaceAnalyzer.detectBestFaceQuad(roi)
+        var localQuad = CubeFaceAnalyzer.detectBestFaceQuad(roi, fullFrameArea = w.toDouble() * h.toDouble())
         roi.release()
+
+        // If tight tracking ROI missed (e.g., rapid hand move), immediately retry full-frame!
+        var activeSearchRect = searchRect
+        if (localQuad == null && prevQuadBounds != null) {
+            activeSearchRect = Rect(0, 0, w, h)
+            localQuad = CubeFaceAnalyzer.detectBestFaceQuad(rgb, fullFrameArea = w.toDouble() * h.toDouble())
+        }
 
         if (localQuad == null) {
             val lostElapsed = nowMs - lastLockedMs
@@ -172,7 +175,7 @@ class ArCubeTracker {
         }
 
         val fullQuad = Array(4) { i ->
-            Point(localQuad[i].x + searchRect.x, localQuad[i].y + searchRect.y)
+            Point(localQuad[i].x + activeSearchRect.x, localQuad[i].y + activeSearchRect.y)
         }
         val minX = fullQuad.minOf { it.x }.toInt().coerceIn(0, w - 1)
         val minY = fullQuad.minOf { it.y }.toInt().coerceIn(0, h - 1)

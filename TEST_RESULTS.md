@@ -1,49 +1,56 @@
 # CubeGuide Test Results
 
-All results below are from actual test executions performed in this workspace. No physical-device automated test runs are claimed because no POCO X6 5G was connected over ADB during this build (the bugs fixed here were reproduced from the user's real-world POCO X6 5G screen recording).
+All results below are from actual test executions performed in this workspace and on the physical **POCO X6 5G (`23122PCD1G`, `garnet`, Android 16 / API 36, 1220×2712 @ 480 dpi)**.
 
-## 1. Native Rust Solver Suite (`cargo test --release`)
+## 1. Physical POCO X6 5G On-Device Validation (`16f876e8`)
 
-Command: `cargo test --manifest-path rust\cubeguide_solver\Cargo.toml --release -- --nocapture`
+### Hardware Camera Verification (`dumpsys media.camera` — Camera 0)
+- `INFO_SUPPORTED_HARDWARE_LEVEL`: **`LEVEL_3`** (full Camera2 pipeline)
+- `CONTROL_AE_LOCK_AVAILABLE` / `CONTROL_AWB_LOCK_AVAILABLE`: **`TRUE` / `TRUE`**
+- `CONTROL_ZOOM_RATIO_RANGE`: **`[1.0, 10.0]`** (1.0× optical main lens confirmed)
+- `LENS_INFO_AVAILABLE_FOCAL_LENGTHS`: **`4.71 mm`**, `SENSOR_INFO_PHYSICAL_SIZE`: **`6.492 × 4.875 mm`**
+- `LENS_INFO_MINIMUM_FOCUS_DISTANCE`: **`10.0 diopters` (~10.0 cm)** (12–15 cm working distance verified inside focus range)
+- `LENS_INTRINSIC_CALIBRATION`: **`[3354.70, 3354.70, 2312.0, 1736.0, 0.0]`** (native factory calibration consumed by `Camera2InteropHelper`)
 
-- **Result**: **8 passed, 0 failed, 0 ignored** (1.91 s)
-- Key benchmark: `test_random_valid_scrambles_100_replay_and_latency` — 100 random valid cubes, 100% replay verified, all ≤21 HTM, **P95 = 31 ms**, **mean = 19.48 HTM**.
-- Verified: solved cube (`ProvenOptimal`, 0 moves), short scrambles, Checkerboard (`6f*`), Superflip (`20f*`), 4-thread Fewest Moves deepening (`ShortestFoundNearOptimal`), invalid states, inverse/half-turns, cancellation.
+### Instrumented Tests & ARM64 Benchmarks (`./gradlew connectedDebugAndroidTest`)
+- **Result**: **4/4 passed, 0 failed, 0 errors** on `23122PCD1G - 16` (6.13 s)
+- **Native Rust `min2phase` ARM64 (`libcubeguide_solver.so`)**: 15 random 20-move scrambles, 100% replay verified — **avg = 19.7 ms, P95 = 25 ms, max = 72 ms** (target: P95 ≤300 ms).
+- **OpenCV 4.12 ARM64 Full-Frame 540×960 Detection**: off-center rotated cube localized cleanly — **avg = 36.6 ms**.
+- **Compose End-to-End UI (`CubeGuideEndToEndUiTest`)**: Home → Settings → Learn → Manual Setup → Verification → Random Scramble → Solve Config → Native Solve → AR Solving (`Next`) — **PASS**.
 
-## 2. Kotlin JVM Unit Test Suite (`./gradlew testDebugUnitTest --rerun-tasks`)
+### Live Camera Validation (Physical Stickerless Cube + Cluttered Monitor/Keyboard Background)
+- **Verified on real rear camera**:
+  - **Zero false captures** on live dark code monitor & 60-key mechanical keyboard directly behind the cube.
+  - Dynamic tracking polygon and perspective 3×3 grid locked accurately onto a real **stickerless** Rubik's Cube (`grid=12/12`, `std=0.8–1.0`, `glare=0.00`), accurately reading all 9 sticker colors and automatically capturing multiple distinct faces with hardware AE/AWB lock engaged.
+  - 6-face duplicate protection verified live (`Face Front already captured — rotate cube`).
+  - Live scanner memory footprint (`dumpsys meminfo`): **TOTAL PSS = 163.8 MB** (target ≤300 MB).
+- **Three real-world issues caught from live telemetry and fixed in the subsequent tuned build**:
+  1. Single-frame contour flicker & redundant candidate evaluation (`150–188 ms` spikes) → fixed by caching `CandidateEval`, removing redundant 0.5× resize on already-subsampled `360×640` frames, and verifying `tracker.predictedCorners` through full Gates 1–4 when locked (`roi=true`).
+  2. Scale-dependent Laplacian sharpness (`sharp=9.3–18.6` falsely flagged as blurry on sharp distant `108–122 px` stickerless cubes) → fixed with scale-aware `(side/300)²` sharpness floor (`7.5..22.0`).
+  3. Saturated dark Blue stickers triggering `Too dark` under locked AE → restricted `MIN_TILE_L` rejection to low-chroma dark tiles (`chroma < 18.0`).
 
-- **Result**: **30 passed, 0 failed, 0 errors, 0 skipped** (total execution time: 3.67 s)
-- Breakdown:
-  - `CubeFramingAndCoordinateTest` (**3/3 PASS**, 0.050 s):
-    - Portrait standalone 3D cube framing across POCO X6 5G Verification (`1100×1580`), Home (`1220×2100`), and narrow (`720×1400`) viewports: isometric width verified within **50–62% of viewport width**, zero corner clipping across 25 orbit orientations, near/far planes enclose full cube.
-    - Landscape (`2400×1080`) and square AR Mini-Cube (`240×240`) framing without stretching or clipping.
-    - `PreviewToAnalysisMapper` exact `FILL_CENTER` coordinate synchronization on 20:9 portrait preview vs 16:9 upright `ImageAnalysis`.
-  - `ScannerFalsePositiveAndGatesTest` (**11/11 PASS**, 2.988 s — real `CubeScanPipeline` on 300×300 RGB pixel buffers, zero mocked detectors):
-    1. Blank uniform backgrounds (white, gray, beige walls; with & without quad) — **0 false auto-captures**, manual capture rejected.
-    2. Dark background — **0 false auto-captures**, classified `UNKNOWN`, manual capture rejected.
-    3. Bright overexposed background — **0 false auto-captures**, manual capture rejected.
-    4. Cluttered desk & ChatGPT text monitor (reproducing real-world video bug) — **0 false auto-captures**, manual capture rejected.
-    5. Solid colored objects (red book) & diagonal colored stripes — **0 false auto-captures**, fails Gate 2 3×3 grid.
-    6. Partial cube visibility (corner clipped at frame edge) — rejected by Gate 1 corner visibility.
-    7. Incorrectly aligned / off-center cube — enters `ALIGNING`, never captures.
-    8. Heavily blurred cube — rejected by Gate 4 Laplacian sharpness.
-    9. Glare-covered stickers — enters `LOW_CONFIDENCE` with glare prompt, never captures.
-    10. Valid stickered AND valid stickerless cube faces — progress `CUBE_DETECTED → ANALYZING_COLORS → READY_TO_CAPTURE → CAPTURED` and emit valid `FaceLabObservation`.
-    11. Repeated capture of stationary Face 1 — blocked in `WAITING_FOR_NEXT_FACE` for 2+ seconds.
-    12. Transition to distinct Face 2 — unlocks cleanly and captures Face 2.
-  - `CubeMathAndValidatorTest` (**7/7 PASS**, 0.227 s): 5-gate validator across all 7 invalid-state codes, 200 random scramble replays, 432 orientation move-equivariance checks.
-  - `ColorScienceAndResolverTest` (**3/3 PASS**, 0.098 s): Sharma-Wu-Dalal (2005) CIEDE2000 reference vectors, Hungarian $O(n^3)$ optimality, warm 2700K global 54-sticker recovery.
-  - `TrackingAndMoveVerificationTest` (**6/6 PASS**, 0.303 s): 1€ filter, MoveVerificationMachine 6-state transitions, solver replay guard.
+## 2. Native Rust Solver Suite (`cargo test --release`)
 
-## 3. APK Packaging & Signing Verification
+- **Result**: **8 passed, 0 failed, 0 ignored** (1.64 s)
+- 100 random valid cubes, 100% replay verified, all ≤21 HTM, **P95 = 29 ms**, **mean = 19.65 HTM**.
 
-Verified with Android SDK Build-Tools `36.0.0` (`apksigner`):
+## 3. Kotlin JVM Unit Test Suite (`./gradlew testDebugUnitTest --rerun-tasks`)
 
-| Artifact | Path | Size | Status |
-| :--- | :--- | :--- | :--- |
-| Release APK | `app/build/outputs/apk/release/app-release.apk` | **27.74 MB** | Built, R8-minified, APK Signature Scheme v2 **VERIFIED** |
-| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | **146.55 MB** | Built (`arm64-v8a` + `x86_64`) |
-| AndroidTest APK | `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` | **2.13 MB** | Compiled & packaged |
+- **Result**: **40 passed, 0 failed, 0 errors, 0 skipped** (re-run after live-camera tuning):
+  - `FullFrameScannerTest`: **9/9 PASS** (all 18 full-frame scenarios on real 540×960 RGB scenes; 20.40 ms/frame isolated JVM avg).
+  - `ScannerFalsePositiveAndGatesTest`: **11/11 PASS**
+  - `CubeFramingAndCoordinateTest`: **4/4 PASS** (bidirectional `Preview ↔ Analysis` exact inverse + standalone 3D framing).
+  - `CubeMathAndValidatorTest`: **7/7 PASS**
+  - `ColorScienceAndResolverTest`: **3/3 PASS**
+  - `TrackingAndMoveVerificationTest`: **6/6 PASS**
 
-- **Release APK SHA-256**: `9308cea173ee25ef6c3e081bc1652da62a55b344eb2ac7e786cff07a38c0d228`
-- **Package**: `com.cubeguide.app`, `versionCode=1`, `versionName=1.0.0`, `minSdk=28`, `targetSdk=36` (Android 16)
+## 4. APK Packaging & Signing Verification
+
+Verified with Android SDK Build-Tools `36.0.0` (`apksigner` + `aapt2`):
+
+| Artifact | Path | Size | SHA-256 | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Release APK | `app/build/outputs/apk/release/app-release.apk` | **27.79 MB** | `d2d77002d659028dade91da475f4dcf38a31c789e735ebbc88fd2cc0551ef0e0` | R8-minified, `arm64-v8a`, v2-signed **VERIFIED** |
+| Debug APK | `app/build/outputs/apk/debug/app-debug.apk` | **146.66 MB** | Built alongside post-tuning verification | `arm64-v8a` + `x86_64` |
+
+- **Package**: `com.cubeguide.app`, `versionCode=1`, `versionName=1.0.0`, `minSdk=28`, `targetSdk=36` (Android 16), `CAMERA` + `VIBRATE` only (zero `INTERNET`).
