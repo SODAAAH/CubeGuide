@@ -227,6 +227,10 @@ fun ArSolvingScreen(
                                 preview,
                                 analysis
                             )
+                            try {
+                                cam.cameraControl.setZoomRatio(1.0f)
+                            } catch (_: Throwable) {
+                            }
                             cameraIntrinsics = Camera2InteropHelper.inspectCamera(cam, 640, 480).intrinsics
                         } catch (_: Throwable) {
                             cameraUnavailable = true
@@ -588,6 +592,7 @@ fun ArSolvingScreen(
                                 animationPaused = state.isPaused,
                                 showColorblindGlyphs = preferences.colorblindSymbols,
                                 interactive = true,
+                                targetViewportFill = 0.72f,
                                 backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
                                 modifier = Modifier.fillMaxSize()
                             )

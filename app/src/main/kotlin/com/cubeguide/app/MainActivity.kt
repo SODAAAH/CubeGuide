@@ -92,7 +92,8 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             onFrameFeedback = vm::onScanFrameFeedback,
             onToggleTorch = vm::toggleScannerTorch,
             onRescanFace = vm::rescanCurrentOrPreviousFace,
-            onManualCapture = vm::captureCurrentFaceManually,
+            onManualCaptureAccepted = vm::onManualCaptureAccepted,
+            onManualCaptureRejected = vm::onManualCaptureRejected,
             onOpenManualSetup = { vm.openManualCubeSetup(scrambled = false) },
             onClose = { vm.navigateTo(AppScreen.HOME) }
         )

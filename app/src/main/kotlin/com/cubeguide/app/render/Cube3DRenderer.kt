@@ -26,6 +26,60 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
+ * Pure-math responsive camera framing for the 3x3x3 cube (side length 3.0, [-1.5, 1.5]^3).
+ * Computes camera distance from the exact perspective tangent-sphere relation along the
+ * limiting viewport axis (horizontal in portrait, vertical in landscape) so the cube
+ * occupies ~50-60% of portrait width without ever touching or clipping viewport edges.
+ */
+data class CubeCameraFraming(
+    val fovyDeg: Float,
+    val aspect: Float,
+    val cameraDistance: Float,
+    val nearPlane: Float,
+    val farPlane: Float
+) {
+    companion object {
+        // 3x3x3 cubies at [-1.5, 1.5]^3 + 0.01 sticker protrusion -> bounding sphere radius 1.5*sqrt(3) ≈ 2.61
+        const val CUBE_BOUNDING_RADIUS = 2.61f
+        // Typical isometric projection spans ~86% of the full corner-to-corner bounding sphere diameter
+        private const val ISOMETRIC_TO_SPHERE_RATIO = 0.86f
+
+        fun compute(
+            viewportWidth: Int,
+            viewportHeight: Int,
+            targetVisualFill: Float = 0.56f,
+            fovyDeg: Float = 35f
+        ): CubeCameraFraming {
+            val w = max(1, viewportWidth).toFloat()
+            val h = max(1, viewportHeight).toFloat()
+            val aspect = (w / h).coerceIn(0.25f, 4.0f)
+            val clampedFill = targetVisualFill.coerceIn(0.35f, 0.78f)
+
+            val halfFovYRad = (fovyDeg * 0.5 * PI / 180.0)
+            val tanHalfV = kotlin.math.tan(halfFovYRad).toFloat()
+            val tanHalfH = tanHalfV * aspect
+            val limitingTanHalf = min(tanHalfV, tanHalfH).coerceAtLeast(0.05f)
+
+            // Convert desired typical isometric visual fill (50-60%) into worst-case bounding-sphere fill
+            val sphereFill = (clampedFill / ISOMETRIC_TO_SPHERE_RATIO).coerceIn(0.42f, 0.88f)
+            val denom = sphereFill * limitingTanHalf
+            val distance = (CUBE_BOUNDING_RADIUS * kotlin.math.sqrt(1f + 1f / (denom * denom)))
+                .coerceIn(7.5f, 45f)
+
+            val near = max(0.5f, distance - 6.5f)
+            val far = max(40f, distance + 14f)
+            return CubeCameraFraming(
+                fovyDeg = fovyDeg,
+                aspect = aspect,
+                cameraDistance = distance,
+                nearPlane = near,
+                farPlane = far
+            )
+        }
+    }
+}
+
+/**
  * Native OpenGL ES 3.0 renderer for CubeGuide's interactive 3D Rubik's Cube.
  * Designed specifically for Adreno 710 (POCO X6 5G): lightweight (<8 MB GPU footprint),
  * 60/120 fps capable, Blinn-Phong + cyan Fresnel rim lighting, exact 3D raycast sticker picking,
@@ -34,7 +88,8 @@ import kotlin.math.sin
 class Cube3DRenderer(
     private val backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f), // #0A0D12
     private val ambientAutoSpin: Boolean = false,
-    private val emeraldCelebrationHalo: Boolean = false
+    private val emeraldCelebrationHalo: Boolean = false,
+    private val targetViewportFill: Float = 0.56f
 ) : GLSurfaceView.Renderer {
 
     @Volatile var cubeState: CubeState = CubeState.SOLVED
@@ -53,6 +108,7 @@ class Cube3DRenderer(
 
     private var viewportWidth = 1
     private var viewportHeight = 1
+    @Volatile private var cameraDistance = 16.0f
     private val projectionMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
@@ -67,6 +123,7 @@ class Cube3DRenderer(
     private var uModelLoc = 0
     private var uColorLoc = 0
     private var uRimColorLoc = 0
+    private var uCameraPosLoc = 0
     private var uHighlightModeLoc = 0
     private var uTimeLoc = 0
     private var uUseGlyphLoc = 0
@@ -208,6 +265,7 @@ class Cube3DRenderer(
         uModelLoc = GLES30.glGetUniformLocation(shaderProgram, "uModel")
         uColorLoc = GLES30.glGetUniformLocation(shaderProgram, "uBaseColor")
         uRimColorLoc = GLES30.glGetUniformLocation(shaderProgram, "uRimColor")
+        uCameraPosLoc = GLES30.glGetUniformLocation(shaderProgram, "uCameraPos")
         uHighlightModeLoc = GLES30.glGetUniformLocation(shaderProgram, "uHighlightMode")
         uTimeLoc = GLES30.glGetUniformLocation(shaderProgram, "uTime")
         uUseGlyphLoc = GLES30.glGetUniformLocation(shaderProgram, "uUseGlyph")
@@ -226,9 +284,21 @@ class Cube3DRenderer(
         viewportWidth = max(1, width)
         viewportHeight = max(1, height)
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
-        val aspect = viewportWidth.toFloat() / viewportHeight.toFloat()
-        Matrix.perspectiveM(projectionMatrix, 0, 34f, aspect, 0.5f, 30f)
-        Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 8.2f, 0f, 0f, 0f, 0f, 1f, 0f)
+        val framing = CubeCameraFraming.compute(
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            targetVisualFill = targetViewportFill
+        )
+        cameraDistance = framing.cameraDistance
+        Matrix.perspectiveM(
+            projectionMatrix,
+            0,
+            framing.fovyDeg,
+            framing.aspect,
+            framing.nearPlane,
+            framing.farPlane
+        )
+        Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, framing.cameraDistance, 0f, 0f, 0f, 0f, 1f, 0f)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -261,6 +331,7 @@ class Cube3DRenderer(
 
         GLES30.glUseProgram(shaderProgram)
         GLES30.glUniform1f(uTimeLoc, elapsedSec)
+        GLES30.glUniform3f(uCameraPosLoc, 0f, 0f, cameraDistance)
         if (emeraldCelebrationHalo) {
             GLES30.glUniform3f(uRimColorLoc, 0.133f, 0.773f, 0.369f) // #22C55E
         } else {
@@ -591,6 +662,7 @@ class Cube3DRenderer(
             in vec2 vUv;
             uniform vec3 uBaseColor;
             uniform vec3 uRimColor;
+            uniform vec3 uCameraPos;
             uniform int uHighlightMode;
             uniform float uTime;
             uniform int uUseGlyph;
@@ -608,7 +680,7 @@ class Cube3DRenderer(
                 }
 
                 vec3 N = normalize(vNormal);
-                vec3 V = normalize(vec3(0.0, 0.0, 8.2) - vWorldPos);
+                vec3 V = normalize(uCameraPos - vWorldPos);
                 vec3 L1 = normalize(vec3(3.2, 4.5, 6.0));
                 vec3 L2 = normalize(vec3(-4.0, -2.0, 3.0));
 

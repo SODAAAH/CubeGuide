@@ -37,6 +37,7 @@ fun InteractiveCube3D(
     ambientAutoSpin: Boolean = false,
     emeraldCelebrationHalo: Boolean = false,
     interactive: Boolean = true,
+    targetViewportFill: Float = 0.56f,
     focusStickerTrigger: Pair<Int, Int>? = null, // (nonce, stickerIndex)
     backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f),
     onStickerTapped: ((Int) -> Unit)? = null
@@ -52,11 +53,12 @@ fun InteractiveCube3D(
         scale == 0f
     }
 
-    val renderer = remember(ambientAutoSpin, emeraldCelebrationHalo) {
+    val renderer = remember(ambientAutoSpin, emeraldCelebrationHalo, targetViewportFill) {
         Cube3DRenderer(
             backgroundColor = backgroundColor,
             ambientAutoSpin = ambientAutoSpin,
-            emeraldCelebrationHalo = emeraldCelebrationHalo
+            emeraldCelebrationHalo = emeraldCelebrationHalo,
+            targetViewportFill = targetViewportFill
         )
     }
 

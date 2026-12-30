@@ -83,6 +83,33 @@ data class GlobalColorResolutionResult(
 )
 
 /**
+ * Tunable calibration parameters for out-of-distribution sticker color rejection.
+ * Treated explicitly as calibration parameters rather than universal physical constants.
+ */
+data class ColorCalibrationConfig(
+    val maxOutOfDistributionDeltaE: Double = 26.0,
+    val minConfidenceMargin: Double = 4.5,
+    val minWhiteLightness: Double = 60.0,
+    val maxWhiteChroma: Double = 25.0,
+    val minDarkLightnessFloor: Double = 20.0,
+    val minMidNeutralChromaFloor: Double = 18.0
+)
+
+/**
+ * Per-sticker perceptual classification result supporting explicit UNKNOWN rejection
+ * when a sampled region falls outside valid Rubik's Cube sticker color distributions.
+ */
+data class StickerColorClassification(
+    val color: CubeColor?, // null == UNKNOWN
+    val deltaE: Double,
+    val margin: Double,
+    val isConfident: Boolean,
+    val rejectionReason: String? = null
+) {
+    val isUnknown: Boolean get() = color == null
+}
+
+/**
  * Global 54-sticker CIELAB + CIEDE2000 + Center-Anchored Balanced Hungarian Color Resolver.
  *
  * Key properties:
@@ -252,20 +279,101 @@ object GlobalColorResolver {
     }
 
     /**
-     * Fast provisional classification for live camera scanning preview (display-only; never locked
-     * permanently until all 6 faces enter `resolveAll54`).
+     * Strict perceptual sticker classifier for live scanning with explicit UNKNOWN
+     * out-of-distribution rejection. Never forces dark screens, gray walls, or muddy
+     * background surfaces into one of the six cube colors.
+     */
+    fun classifyFaceWithConfidence(
+        labTiles: List<CieLab>,
+        profile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL,
+        config: ColorCalibrationConfig = ColorCalibrationConfig()
+    ): List<StickerColorClassification> {
+        // Gentle per-face illuminant adaptation only when a genuine bright neutral (white) tile exists
+        val whiteCandidate = labTiles
+            .filter { it.l >= config.minWhiteLightness && it.chroma <= config.maxWhiteChroma + 6.0 }
+            .minByOrNull { (100.0 - it.l) + it.chroma * 1.5 }
+        val shiftA = if (whiteCandidate != null) (whiteCandidate.a * 0.45).coerceIn(-14.0, 14.0) else 0.0
+        val shiftB = if (whiteCandidate != null) (whiteCandidate.b * 0.45).coerceIn(-14.0, 14.0) else 0.0
+
+        return labTiles.map { raw ->
+            val lab = CieLab(raw.l, raw.a - shiftA, raw.b - shiftB)
+
+            // 1. Reject dark / black achromatic pixels (screens, shadows, black desks)
+            if (lab.l < config.minDarkLightnessFloor && lab.chroma < config.minMidNeutralChromaFloor + 6.0) {
+                return@map StickerColorClassification(
+                    color = null,
+                    deltaE = 99.0,
+                    margin = 0.0,
+                    isConfident = false,
+                    rejectionReason = "Dark/black surface"
+                )
+            }
+
+            // 2. Reject mid-tone neutral grays/browns/beiges (walls, wood desks, skin tones)
+            if (lab.l < config.minWhiteLightness && lab.chroma < config.minMidNeutralChromaFloor) {
+                return@map StickerColorClassification(
+                    color = null,
+                    deltaE = 99.0,
+                    margin = 0.0,
+                    isConfident = false,
+                    rejectionReason = "Low-chroma neutral background"
+                )
+            }
+
+            // 3. Score exact CIEDE2000 against all 6 reference cube colors
+            var bestColor: CubeColor = CubeColor.WHITE
+            var bestDe = Double.POSITIVE_INFINITY
+            var secondDe = Double.POSITIVE_INFINITY
+
+            for ((cubeColor, centroid) in profile.centroids) {
+                // Prevent dark/low-lightness tiles from matching WHITE, and high-chroma tiles from matching WHITE
+                if (cubeColor == CubeColor.WHITE &&
+                    (lab.l < config.minWhiteLightness || lab.chroma > config.maxWhiteChroma)
+                ) {
+                    continue
+                }
+                val de = CieLab.deltaE2000(lab, centroid)
+                if (de < bestDe) {
+                    secondDe = bestDe
+                    bestDe = de
+                    bestColor = cubeColor
+                } else if (de < secondDe) {
+                    secondDe = de
+                }
+            }
+
+            val margin = if (secondDe.isFinite()) (secondDe - bestDe) else 0.0
+            if (!bestDe.isFinite() || bestDe > config.maxOutOfDistributionDeltaE) {
+                return@map StickerColorClassification(
+                    color = null,
+                    deltaE = bestDe.coerceAtMost(99.0),
+                    margin = margin,
+                    isConfident = false,
+                    rejectionReason = "Out-of-distribution color (ΔE00=${"%.1f".format(bestDe)})"
+                )
+            }
+
+            val confident = margin >= config.minConfidenceMargin &&
+                bestDe <= (config.maxOutOfDistributionDeltaE * 0.85)
+
+            StickerColorClassification(
+                color = bestColor,
+                deltaE = bestDe,
+                margin = margin,
+                isConfident = confident,
+                rejectionReason = if (confident) null else "Ambiguous color margin"
+            )
+        }
+    }
+
+    /**
+     * Fast provisional classification returning nullable colors (null == UNKNOWN).
      */
     fun classifyFaceProvisional(
         labTiles: List<CieLab>,
-        profile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL
-    ): List<CubeColor> {
-        return labTiles.map { lab ->
-            // Mild per-face neutral white adaptation for display responsiveness
-            if (lab.l > 76.0 && lab.chroma < 18.0 && abs(lab.b) < 16.0) {
-                CubeColor.WHITE
-            } else {
-                profile.classifySingle(lab).first
-            }
-        }
+        profile: CalibratedColorProfile = CalibratedColorProfile.DEFAULT_PROVISIONAL,
+        config: ColorCalibrationConfig = ColorCalibrationConfig()
+    ): List<CubeColor?> {
+        return classifyFaceWithConfidence(labTiles, profile, config).map { it.color }
     }
 }

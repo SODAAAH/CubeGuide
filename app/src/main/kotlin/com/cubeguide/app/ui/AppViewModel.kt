@@ -55,6 +55,7 @@ data class ScannerUiState(
     val singleRescanFace: Face? = null,
     val capturedFaces: Map<Face, FaceLabObservation> = emptyMap(),
     val liveFeedback: ScanFrameFeedback? = null,
+    val manualCaptureError: String? = null,
     val torchEnabled: Boolean = false,
     val aeAwbLocked: Boolean = false,
     val cameraHardwareLevel: String = "CHECKING"
@@ -248,22 +249,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onScanFrameFeedback(fb: ScanFrameFeedback) {
-        _scanner.update { it.copy(liveFeedback = fb) }
+        _scanner.update {
+            it.copy(
+                liveFeedback = fb,
+                manualCaptureError = if (fb.canManualCapture) null else it.manualCaptureError
+            )
+        }
         val ready = fb.readyObservation ?: return
         commitFaceObservation(ready)
     }
 
-    fun captureCurrentFaceManually() {
-        val fb = _scanner.value.liveFeedback ?: return
-        val face = _scanner.value.activeFace
-        commitFaceObservation(
-            FaceLabObservation(
-                face = face,
-                labTiles = fb.labTiles,
-                glareRatios = fb.glareRatios,
-                sharpnessScore = fb.sharpnessScore
-            )
-        )
+    fun onManualCaptureAccepted(obs: FaceLabObservation) {
+        _scanner.update { it.copy(manualCaptureError = null) }
+        commitFaceObservation(obs)
+    }
+
+    fun onManualCaptureRejected(reason: String) {
+        feedback.warningDoubleHaptic(preferences.value.hapticsEnabled)
+        _scanner.update { it.copy(manualCaptureError = reason) }
     }
 
     private fun commitFaceObservation(obs: FaceLabObservation) {
@@ -311,7 +314,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _scanner.value = cur.copy(
             stepIndex = targetStep,
             capturedFaces = nextMap,
-            liveFeedback = null
+            liveFeedback = null,
+            manualCaptureError = null
         )
     }
 

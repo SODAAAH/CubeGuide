@@ -1,18 +1,18 @@
 # Known Limitations & Honest Engineering Scope
 
-1. **No Physical POCO X6 5G Device Testing Performed Yet**:
-   - No physical device was connected over ADB during development, and the host's pre-existing AVD (`baonplan_x86_64_api34`) had a missing `system-images/android-34/google_apis/x86_64` directory.
-   - Consequently, real-device camera lighting tests, physical stickered/stickerless optical accuracy measurements, on-device ARM64 solver P95 latency, Adreno 710 FPS/RSS profiling, and 20-minute thermal soak tests have **not** yet been run on the POCO X6 5G hardware. All acceptance targets in `POCO_X6_5G_OPTIMIZATION.md` remain design targets until measured on the physical device.
+1. **Real-World Re-Validation Pending on Physical POCO X6 5G**:
+   - Both bugs reported from the user's POCO X6 5G video (oversized portrait 3D cube clipping and false-positive auto-capture on a computer monitor) have been root-caused, fixed, and verified with 30 JVM unit tests (including pixel-level synthetic frame tests) and 8 Rust solver tests.
+   - Because no POCO X6 5G is attached via ADB to this host (and the host AVD lacks its `android-34` system image), on-device re-verification of the updated APK under varied real-world lighting, stickerless vs. stickered cubes, and 12–15 cm working distance still needs to be confirmed on the physical phone.
 
-2. **Classical OpenCV Geometric Tracking vs. Custom Fine-Tuned Neural Corner Detector**:
-   - Unlike the blueprint's multi-week Phase 2 neural pipeline (which requires curating and annotating 3,000–5,000 labeled images of stickered/stickerless cube corners to fine-tune YOLOX-Nano/MobileNetV3), v1.0 uses classical OpenCV multi-cue quadrilateral detection (`Canny` + morphology + contour polygon approximation + perspective warp) with an aligned 3×3 reticle fallback during scanning.
-   - **Real-world impact**: Traditional black-bordered stickered cubes and high-contrast backgrounds lock cleanly for 6-DoF `SOLVEPNP_IPPE_SQUARE` tracking. On flush stickerless speedcubes against matching bright/cluttered backgrounds or during heavy finger occlusion, 6-DoF quad lock may drop intermittently; when that happens, CubeGuide deliberately hides the AR arrow (never drawing a ghost overlay) and expands the synchronized interactive 3D mini-cube fallback with full manual `Previous / Pause / Next` controls.
+2. **Classical OpenCV Quad Detection vs. Fine-Tuned Neural Corner Detector**:
+   - Gate 1 now combines luminance Canny + per-channel RGB chroma Canny with strict convexity, corner-margin, angle, and alignment checks, and **never** falls back to sampling an empty reticle.
+   - On matte/glossy stickerless speedcubes whose outer border blends heavily into a same-colored background (e.g., white cube edge on a white desk), classical outer-quad contour extraction may require holding the cube over a contrasting background so all 4 outer corners are clearly visible.
 
 3. **Unobservable Back-Face (`B`) Turns**:
-   - Turning the back face (`B`, `B'`, `B2`) does not change any sticker on the front face observed by a single rear smartphone camera. CubeGuide detects Back-face moves in the user's current held orientation, avoids deadlocking auto-advance, expands the 3D mini-cube animation, and prompts the user to tilt slightly or tap `Next`.
+   - Turning the back face (`B`, `B'`, `B2`) does not alter front-face stickers visible to a single rear camera. CubeGuide detects Back-face moves, expands the synchronized 3D mini-cube, and prompts manual `Next` confirmation.
 
 4. **Fewest Moves Optimality Honesty**:
-   - v1.0 Fewest Moves uses multi-threaded iterative two-phase deepening (`min2phase`) capped at 3.5 seconds and ~1.5–4 MB RAM. Because two-phase search does not exhaustively prove global minimality for general random scrambles, non-trivial Fewest Moves results are strictly labeled **Shortest Found — Near-Optimal** (only trivial 0–1 move cubes receive **Proven Optimal**). An opt-in RAM-gated clean-room Rust H48 IDA* prover is planned for v1.5+ behind the existing `CubeSolver` trait boundary.
+   - v1.0 Fewest Moves uses multi-threaded iterative two-phase deepening (`min2phase`) capped at 3.5 seconds and is strictly labeled **Shortest Found — Near-Optimal** (only trivial 0–1 move states receive **Proven Optimal**). An opt-in RAM-gated clean-room Rust H48 IDA* prover is planned for v1.5+.
 
 5. **OpenCV Packaging Footprint**:
-   - The official Apache-2.0 Maven Central `org.opencv:opencv:4.12.0` AAR bundles all standard OpenCV modules (`libopencv_java4.so` is 22.9 MB for `arm64-v8a`), accounting for ~83% of the 27.72 MB Release APK. Building a stripped custom OpenCV (`core`, `imgproc`, `calib3d` only) from source would reduce the Release APK below 8 MB in a future optimization pass.
+   - The official Apache-2.0 Maven Central `org.opencv:opencv:4.12.0` AAR accounts for 22.9 MB (`arm64-v8a`) of the 27.74 MB Release APK.
