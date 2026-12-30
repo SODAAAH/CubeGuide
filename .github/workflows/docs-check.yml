@@ -1,0 +1,62 @@
+name: Docs & Hygiene Check
+
+on:
+  push:
+    branches: ["main", "chore/**"]
+  pull_request:
+
+concurrency:
+  group: docs-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-links-and-secrets:
+    name: Verify Markdown Links & Forbidden Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check relative Markdown links and tracked secrets/keystores
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          root = pathlib.Path(".")
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = [
+              p for p in tracked
+              if p.endswith((".jks", ".keystore"))
+              or pathlib.Path(p).name in ("keystore.properties", "local.properties", ".env")
+              or p.startswith("ml/raw_downloads/")
+          ]
+          if forbidden:
+              print("FORBIDDEN TRACKED FILES:", forbidden)
+              sys.exit(1)
+
+          md_files = [
+              root / p for p in tracked
+              if p.endswith(".md") and not p.startswith("ml/artifacts/")
+          ]
+          link_re = re.compile(r'\[[^\]]*\]\(([^)#]+)(?:#[^)]*)?\)|src="([^"]+)"')
+          broken = []
+          for mf in md_files:
+              text = mf.read_text(encoding="utf-8", errors="ignore")
+              for m in link_re.finditer(text):
+                  target = (m.group(1) or m.group(2) or "").strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:", "data:")):
+                      continue
+                  if not (mf.parent / target).exists():
+                      broken.append((str(mf), target))
+          if broken:
+              for src, tgt in broken:
+                  print(f"BROKEN LINK in {src} -> {tgt}")
+              sys.exit(1)
+          print(f"OK: checked {len(md_files)} markdown files, {len(tracked)} tracked files, 0 forbidden, 0 broken links.")
+          PY

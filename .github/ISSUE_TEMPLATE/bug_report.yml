@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a crash, scanning failure, incorrect move guidance, or UI bug.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open CubeGuide
+        2. Tap Start Scanning
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CubeGuide version
+      placeholder: "e.g., v1.3.0 (arm64-v8a) or v1.1.0"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device model & Android version
+      placeholder: "e.g., POCO X6 5G, Android 16"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Camera Scanner
+        - 3D Verification / Color Editing
+        - Solver
+        - AR Solving / 3D Demo Arrows
+        - Orientation Assistant
+        - History / Settings
+        - Build / CI
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Cube / lighting / logs (optional)
+      description: Stickered vs stickerless cube, lighting conditions, or logcat snippet. Do NOT attach personal photos or secrets.

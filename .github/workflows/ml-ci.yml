@@ -1,0 +1,45 @@
+name: ML Pipeline CI
+
+on:
+  push:
+    branches: ["main", "chore/**"]
+    paths:
+      - "ml/**"
+      - ".github/workflows/ml-ci.yml"
+  pull_request:
+    paths:
+      - "ml/**"
+
+concurrency:
+  group: ml-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-unit-tests:
+    name: ML Pure-Python Unit Tests (No GPU / TF)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight test dependencies
+        run: pip install numpy pillow pytest
+
+      - name: Syntax check ML scripts
+        run: |
+          python -m py_compile \
+            ml/train_mobilenetv3_cube_keypoints.py \
+            ml/evaluate_model.py \
+            ml/export_litert.py \
+            ml/scripts/clean_dedup_convert.py \
+            ml/scripts/build_colab_notebook.py \
+            ml/scripts/integrate_trained_model.py
+
+      - name: Run ML unit tests
+        run: python -m pytest ml/tests/test_ml_pipeline.py -v

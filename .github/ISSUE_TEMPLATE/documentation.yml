@@ -1,0 +1,18 @@
+name: Documentation Issue
+description: Fix unclear, outdated, or broken documentation.
+title: "[Docs]: "
+labels: ["documentation"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Document or link
+      placeholder: "e.g., docs/SCANNER.md"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What needs updating?
+    validations:
+      required: true

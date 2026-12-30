@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest an improvement to scanning, visual guidance, solver modes, or accessibility.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or user need
+      description: What is difficult or missing right now?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how it should work from a user's perspective.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Offline & scope check
+      options:
+        - label: Works fully offline without adding INTERNET permission
+        - label: Keeps beginner usability simple (no required cube notation knowledge)

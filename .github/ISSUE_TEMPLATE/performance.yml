@@ -1,0 +1,38 @@
+name: Performance Issue
+description: Report frame drops, lag, high memory, battery drain, or overheating.
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device, SoC, RAM & Android version
+      placeholder: "e.g., Redmi Note / POCO X6 5G, 4 GB RAM, Android 14"
+    validations:
+      required: true
+  - type: input
+    id: apk
+    attributes:
+      label: APK variant & version
+      placeholder: "e.g., app-arm64-v8a-release.apk v1.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: screen
+    attributes:
+      label: Affected screen
+      options:
+        - Camera Scanner
+        - 3D Verification
+        - Solver (Fast Practical / Fewest Moves)
+        - AR Solving / 3D Demo
+        - App Startup / Memory
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Measured behavior (FPS, latency, RAM, thermal state)
+      description: Include Settings -> Diagnostics output if available.
+    validations:
+      required: true
