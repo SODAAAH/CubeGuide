@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist isometric 3x3 cube mark with Electric Cyan directional arc -->
+    <path
+        android:fillColor="#1C2331"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.4"
+        android:pathData="M54,24 L78,37.5 L78,66.5 L54,80 L30,66.5 L30,37.5 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.22"
+        android:pathData="M54,24 L78,37.5 L54,51 L30,37.5 Z" />
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2"
+        android:pathData="M54,51 L54,80 M54,51 L78,37.5 M54,51 L30,37.5" />
+    <!-- Subtle inner 3x3 facet divisions -->
+    <path
+        android:strokeColor="#A7B4C7"
+        android:strokeAlpha="0.5"
+        android:strokeWidth="1.2"
+        android:pathData="M42,30.7 L66,44.2 M66,30.7 L42,44.2 M38,42 L38,71 M46,46.5 L46,75.5 M62,46.5 L62,75.5 M70,42 L70,71" />
+    <!-- Luminous directional guide accent -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M74,28 A28,28 0 0,1 85,54" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M85,58 L80,49 L89,50 Z" />
+</vector>

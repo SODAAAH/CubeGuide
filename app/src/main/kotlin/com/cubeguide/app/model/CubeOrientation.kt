@@ -1,0 +1,219 @@
+package com.cubeguide.app.model
+
+/**
+ * Exact 24 rigid whole-cube 3D rotations (chiral octahedral group O, order 24).
+ *
+ * Each CubeOrientation maps canonical cube coordinates into the user's current held view:
+ * - `applyToState(state)` returns the 54-sticker state as seen when held in this orientation.
+ * - `remapCanonicalFaceToView(canonicalFace)` returns which physical side (U/R/F/D/L/B)
+ *   the canonical face currently occupies in the user's hands.
+ * - `remapMoveToView(move)` remaps a canonical solver move so AR arrows and subtitles always
+ *   match the user's live grip even when they rotate the entire cube!
+ */
+data class CubeOrientation(
+    val id: Int,
+    val frontFace: Face,
+    val upFace: Face,
+    val stickerPermutation: IntArray, // newIdx -> oldIdx in canonical CubeState
+    val canonicalToViewFace: Map<Face, Face>,
+    val viewToCanonicalFace: Map<Face, Face>
+) {
+    fun applyToState(state: CubeState): CubeState {
+        val out = ArrayList<CubeColor>(54)
+        for (i in 0 until 54) {
+            out.add(state.stickers[stickerPermutation[i]])
+        }
+        return CubeState(out)
+    }
+
+    /**
+     * Given a move defined in canonical cube coordinates, returns the equivalent physical
+     * move in the user's current held viewpoint.
+     */
+    fun remapCanonicalMoveToView(move: CubeMove): CubeMove {
+        val viewFace = canonicalToViewFace[move.face] ?: move.face
+        return CubeMove(viewFace, move.quarterTurns)
+    }
+
+    /**
+     * Given a physical move performed in the user's current held viewpoint, returns the
+     * corresponding canonical move on the internal digital twin.
+     */
+    fun remapViewMoveToCanonical(viewMove: CubeMove): CubeMove {
+        val canonicalFace = viewToCanonicalFace[viewMove.face] ?: viewMove.face
+        return CubeMove(canonicalFace, viewMove.quarterTurns)
+    }
+
+    /**
+     * Given a color-anchored move and the canonical cube state, returns the physical move
+     * in this held orientation (guaranteed invariant under whole-cube rotations).
+     */
+    fun resolveColorMove(colorMove: ColorAnchoredMove, canonicalState: CubeState): CubeMove {
+        val canonicalFace = Face.ALL.firstOrNull { canonicalState.centerColor(it) == colorMove.centerColor }
+            ?: Face.F
+        return remapCanonicalMoveToView(CubeMove(canonicalFace, colorMove.quarterTurns))
+    }
+
+    companion object {
+        /**
+         * Generates all 24 exact rigid rotations by BFS closure over the 3 elementary
+         * 90° whole-cube rotations: x (like R), y (like U), z (like F).
+         */
+        val ALL_24: List<CubeOrientation> by lazy { buildAll24() }
+
+        val IDENTITY: CubeOrientation get() = ALL_24[0]
+
+        fun findByFrontAndUp(front: Face, up: Face): CubeOrientation? =
+            ALL_24.firstOrNull { it.frontFace == front && it.upFace == up }
+
+        /**
+         * Scores an observed 9-sticker front face against all 24 rigid rotations of `expectedState`.
+         * Returns the top matches sorted by matching sticker count descending.
+         */
+        fun matchFrontFace(
+            expectedState: CubeState,
+            observedFront9: List<CubeColor>
+        ): List<Pair<CubeOrientation, Int>> {
+            require(observedFront9.size == 9)
+            return ALL_24.map { orient ->
+                val rotated = orient.applyToState(expectedState)
+                val front = rotated.faceStickers(Face.F)
+                var matches = 0
+                for (i in 0 until 9) {
+                    if (front[i] == observedFront9[i]) matches++
+                }
+                orient to matches
+            }.sortedByDescending { it.second }
+        }
+
+        private fun compose(outer: IntArray, inner: IntArray): IntArray {
+            // result[i] = inner[outer[i]]
+            return IntArray(54) { i -> inner[outer[i]] }
+        }
+
+        private fun rotateFaceCWPerm(p: IntArray, base: Int) {
+            val copy = IntArray(9) { p[base + it] }
+            p[base + 0] = copy[6]
+            p[base + 1] = copy[3]
+            p[base + 2] = copy[0]
+            p[base + 3] = copy[7]
+            p[base + 4] = copy[4]
+            p[base + 5] = copy[1]
+            p[base + 6] = copy[8]
+            p[base + 7] = copy[5]
+            p[base + 8] = copy[2]
+        }
+
+        private fun rotateFaceCCWPerm(p: IntArray, base: Int) {
+            repeat(3) { rotateFaceCWPerm(p, base) }
+        }
+
+        private fun rotateFace180Perm(p: IntArray, base: Int) {
+            repeat(2) { rotateFaceCWPerm(p, base) }
+        }
+
+        private fun copyFace(src: IntArray, dst: IntArray, from: Face, to: Face) {
+            for (i in 0 until 9) {
+                dst[to.offset + i] = src[from.offset + i]
+            }
+        }
+
+        /**
+         * Whole-cube rotation y (90° clockwise looking from U):
+         * F -> L, L -> B, B -> R, R -> F; U rotates CW, D rotates CCW.
+         * So new F comes from old R, new L from old F, new B from old L, new R from old B.
+         */
+        private fun genY(): IntArray {
+            val id = IntArray(54) { it }
+            val p = id.copyOf()
+            copyFace(id, p, from = Face.R, to = Face.F)
+            copyFace(id, p, from = Face.F, to = Face.L)
+            copyFace(id, p, from = Face.L, to = Face.B)
+            copyFace(id, p, from = Face.B, to = Face.R)
+            rotateFaceCWPerm(p, Face.U.offset)
+            rotateFaceCCWPerm(p, Face.D.offset)
+            return p
+        }
+
+        /**
+         * Whole-cube rotation x (90° clockwise looking from R, i.e., F tilts up to U):
+         * F -> U -> B (180°) -> D -> F; R rotates CW, L rotates CCW.
+         * So new U = old F, new F = old D, new D = old B (rotated 180), new B = old U (rotated 180).
+         */
+        private fun genX(): IntArray {
+            val id = IntArray(54) { it }
+            val p = id.copyOf()
+            copyFace(id, p, from = Face.F, to = Face.U)
+            copyFace(id, p, from = Face.D, to = Face.F)
+            copyFace(id, p, from = Face.B, to = Face.D)
+            rotateFace180Perm(p, Face.D.offset)
+            copyFace(id, p, from = Face.U, to = Face.B)
+            rotateFace180Perm(p, Face.B.offset)
+            rotateFaceCWPerm(p, Face.R.offset)
+            rotateFaceCCWPerm(p, Face.L.offset)
+            return p
+        }
+
+        /**
+         * Whole-cube rotation z (90° clockwise looking from F, i.e., U tilts to R):
+         * U -> R -> D -> L -> U (each rotated 90° CW in face coords); F CW, B CCW.
+         */
+        private fun genZ(): IntArray {
+            val id = IntArray(54) { it }
+            val p = id.copyOf()
+            copyFace(id, p, from = Face.L, to = Face.U)
+            rotateFaceCWPerm(p, Face.U.offset)
+            copyFace(id, p, from = Face.U, to = Face.R)
+            rotateFaceCWPerm(p, Face.R.offset)
+            copyFace(id, p, from = Face.R, to = Face.D)
+            rotateFaceCWPerm(p, Face.D.offset)
+            copyFace(id, p, from = Face.D, to = Face.L)
+            rotateFaceCWPerm(p, Face.L.offset)
+            rotateFaceCWPerm(p, Face.F.offset)
+            rotateFaceCCWPerm(p, Face.B.offset)
+            return p
+        }
+
+        private fun buildAll24(): List<CubeOrientation> {
+            val id = IntArray(54) { it }
+            val gens = listOf(genX(), genY(), genZ())
+            val visited = LinkedHashMap<List<Int>, IntArray>()
+            val queue = ArrayDeque<IntArray>()
+            visited[id.toList()] = id
+            queue.add(id)
+
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                for (g in gens) {
+                    val next = compose(g, cur)
+                    val key = next.toList()
+                    if (!visited.containsKey(key)) {
+                        visited[key] = next
+                        queue.add(next)
+                    }
+                }
+            }
+
+            check(visited.size == 24) { "Expected 24 rigid cube orientations, got ${visited.size}" }
+
+            return visited.values.mapIndexed { idx, perm ->
+                val viewToCan = mutableMapOf<Face, Face>()
+                val canToView = mutableMapOf<Face, Face>()
+                for (viewFace in Face.ALL) {
+                    val origCenterIdx = perm[viewFace.centerIndex]
+                    val origFace = Face.fromIndex(origCenterIdx / 9)
+                    viewToCan[viewFace] = origFace
+                    canToView[origFace] = viewFace
+                }
+                CubeOrientation(
+                    id = idx,
+                    frontFace = viewToCan.getValue(Face.F),
+                    upFace = viewToCan.getValue(Face.U),
+                    stickerPermutation = perm,
+                    canonicalToViewFace = canToView,
+                    viewToCanonicalFace = viewToCan
+                )
+            }
+        }
+    }
+}

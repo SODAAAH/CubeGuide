@@ -1,0 +1,490 @@
+package com.cubeguide.app.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.Shuffle
+import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.cubeguide.app.model.CubeColor
+import com.cubeguide.app.model.CubeState
+import com.cubeguide.app.model.Face
+import com.cubeguide.app.model.ValidationResult
+import com.cubeguide.app.render.InteractiveCube3D
+import com.cubeguide.app.ui.VerificationUiState
+import com.cubeguide.app.ui.theme.CubeGuideColors
+
+@Composable
+fun VerificationScreen(
+    state: VerificationUiState,
+    showColorblindGlyphs: Boolean,
+    onBack: () -> Unit,
+    onSelectSticker: (Int) -> Unit,
+    onPaintSelected: (CubeColor) -> Unit,
+    onUndo: () -> Unit,
+    onResetToOriginal: () -> Unit,
+    onToggle2DNet: () -> Unit,
+    onFocusSuspect: () -> Unit,
+    onRescanFace: (Face) -> Unit,
+    onPracticeScramble: () -> Unit,
+    onContinue: () -> Unit
+) {
+    val isValid = state.validationResult is ValidationResult.Valid
+    val selectedFace = state.selectedStickerIndex?.let { Face.fromIndex(it / 9) } ?: Face.F
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CubeGuideColors.BgBase)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        // Header: Back, Title, Live Validation Pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "Back",
+                        tint = CubeGuideColors.TextPrimary
+                    )
+                }
+                Text(
+                    text = "Verify Cube",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = CubeGuideColors.TextPrimary
+                )
+            }
+
+            // Tapping invalid pill automatically orbits 3D model to lowest-confidence suspect tile
+            val pillColor = when {
+                !isValid -> CubeGuideColors.ErrorRed
+                state.lowConfidenceIndices.isNotEmpty() -> CubeGuideColors.WarningAmber
+                else -> CubeGuideColors.SuccessGreen
+            }
+            val pillText = when (val vr = state.validationResult) {
+                is ValidationResult.Valid -> if (state.lowConfidenceIndices.isNotEmpty()) {
+                    "Check ${state.lowConfidenceIndices.size}"
+                } else {
+                    "Valid • Ready"
+                }
+                is ValidationResult.Invalid -> vr.headline
+            }
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = pillColor.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, pillColor),
+                modifier = Modifier.clickable(onClick = onFocusSuspect)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isValid) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
+                        contentDescription = null,
+                        tint = pillColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = pillColor
+                    )
+                }
+            }
+        }
+
+        // Diagnostic explanation banner when invalid or low-confidence tiles exist
+        when (val vr = state.validationResult) {
+            is ValidationResult.Invalid -> {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = CubeGuideColors.Surface1,
+                    border = BorderStroke(1.dp, CubeGuideColors.ErrorRed.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onFocusSuspect)
+                ) {
+                    Text(
+                        text = vr.explanation,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = CubeGuideColors.TextPrimary,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+            is ValidationResult.Valid -> {
+                if (state.lowConfidenceIndices.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = CubeGuideColors.Surface1,
+                        border = BorderStroke(1.dp, CubeGuideColors.WarningAmber.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onFocusSuspect)
+                    ) {
+                        Text(
+                            text = "Amber-ringed stickers had narrow color margin. Tap any sticker to inspect or correct.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CubeGuideColors.TextSecondary,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Main Interactive 3D Cube / 2D Flat Net Stage
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(CubeGuideColors.Surface1)
+                .border(1.dp, CubeGuideColors.BorderSubtle, RoundedCornerShape(20.dp))
+        ) {
+            if (state.show2DNet) {
+                CubeFlatNet2D(
+                    state = state.editedState,
+                    selectedIndex = state.selectedStickerIndex,
+                    lowConfidence = state.lowConfidenceIndices,
+                    showGlyphs = showColorblindGlyphs,
+                    onSelect = onSelectSticker,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(14.dp)
+                )
+            } else {
+                InteractiveCube3D(
+                    cubeState = state.editedState,
+                    lowConfidenceIndices = state.lowConfidenceIndices,
+                    selectedStickerIndex = state.selectedStickerIndex,
+                    showColorblindGlyphs = showColorblindGlyphs,
+                    focusStickerTrigger = state.focusStickerTrigger,
+                    backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f), // #131822
+                    onStickerTapped = onSelectSticker,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Corner 3D <-> 2D toggle pill
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = CubeGuideColors.HudScrim,
+                border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .clickable(onClick = onToggle2DNet)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (state.show2DNet) Icons.Outlined.ViewInAr else Icons.Outlined.GridOn,
+                        contentDescription = null,
+                        tint = CubeGuideColors.AccentCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (state.show2DNet) "3D View" else "2D Net",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CubeGuideColors.TextPrimary
+                    )
+                }
+            }
+
+            // Undo / Reset / Practice Scramble quick toolbar at bottom of viewport
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (state.undoStack.isNotEmpty()) {
+                    SmallViewportChip(
+                        icon = Icons.AutoMirrored.Outlined.Undo,
+                        label = "Undo",
+                        onClick = onUndo
+                    )
+                    SmallViewportChip(
+                        icon = Icons.Outlined.Restore,
+                        label = "Reset",
+                        onClick = onResetToOriginal
+                    )
+                }
+                if (!state.fromCameraScan) {
+                    SmallViewportChip(
+                        icon = Icons.Outlined.Shuffle,
+                        label = "Random Scramble",
+                        onClick = onPracticeScramble
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // Color Palette Dock (6 Circular 48dp Swatches with optional colorblind glyphs)
+        Text(
+            text = if (state.selectedStickerIndex != null) {
+                "Tap a color to paint ${selectedFace.displayName} sticker #${(state.selectedStickerIndex % 9) + 1}"
+            } else {
+                "Tap any sticker on the cube to correct its color"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = CubeGuideColors.TextSecondary
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CubeColor.ALL.forEach { color ->
+                val isSelectedBrush = state.selectedBrushColor == color
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(color.argbHex))
+                        .border(
+                            width = if (isSelectedBrush) 3.dp else 1.dp,
+                            color = if (isSelectedBrush) CubeGuideColors.AccentCyan else CubeGuideColors.BorderSubtle,
+                            shape = CircleShape
+                        )
+                        .clickable { onPaintSelected(color) }
+                        .semantics { contentDescription = "Paint ${color.displayName}" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (showColorblindGlyphs) {
+                        Text(
+                            text = color.colorblindGlyph,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (color.glyphDarkInk) CubeGuideColors.BgBase else Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Bottom Controls: Rescan Face + Continue CTA (Strictly disabled unless valid)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            TextButton(
+                onClick = { onRescanFace(selectedFace) },
+                modifier = Modifier.height(52.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CameraAlt,
+                    contentDescription = null,
+                    tint = CubeGuideColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Rescan ${selectedFace.code}",
+                    color = CubeGuideColors.TextSecondary
+                )
+            }
+
+            Button(
+                onClick = onContinue,
+                enabled = isValid,
+                shape = RoundedCornerShape(28.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CubeGuideColors.AccentCyan,
+                    contentColor = CubeGuideColors.AccentCyanInk,
+                    disabledContainerColor = CubeGuideColors.Surface2,
+                    disabledContentColor = CubeGuideColors.TextMuted
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp)
+            ) {
+                Text(
+                    text = if (isValid) "Continue" else "Fix Cube to Continue",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmallViewportChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = CubeGuideColors.HudScrim,
+        border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = CubeGuideColors.TextSecondary, modifier = Modifier.size(15.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = CubeGuideColors.TextPrimary)
+        }
+    }
+}
+
+@Composable
+private fun CubeFlatNet2D(
+    state: CubeState,
+    selectedIndex: Int?,
+    lowConfidence: Set<Int>,
+    showGlyphs: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Classic unfolded cross layout:
+    //       [U]
+    // [L] [F] [R] [B]
+    //       [D]
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Spacer(Modifier.weight(1f))
+            FaceNetGrid(Face.U, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FaceNetGrid(Face.L, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+            FaceNetGrid(Face.F, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+            FaceNetGrid(Face.R, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+            FaceNetGrid(Face.B, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Spacer(Modifier.weight(1f))
+            FaceNetGrid(Face.D, state, selectedIndex, lowConfidence, showGlyphs, onSelect, Modifier.weight(1f))
+            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun FaceNetGrid(
+    face: Face,
+    state: CubeState,
+    selectedIndex: Int?,
+    lowConfidence: Set<Int>,
+    showGlyphs: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.aspectRatio(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        for (r in 0..2) {
+            Row(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                for (c in 0..2) {
+                    val idx = face.offset + r * 3 + c
+                    val color = state[idx]
+                    val isSel = selectedIndex == idx
+                    val isLow = idx in lowConfidence
+                    val borderCol = when {
+                        isSel -> CubeGuideColors.AccentCyan
+                        isLow -> CubeGuideColors.WarningAmber
+                        else -> CubeGuideColors.BgBase
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(color.argbHex))
+                            .border(if (isSel || isLow) 2.dp else 0.5.dp, borderCol, RoundedCornerShape(4.dp))
+                            .clickable { onSelect(idx) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (showGlyphs) {
+                            Text(
+                                text = color.colorblindGlyph,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (color.glyphDarkInk) CubeGuideColors.BgBase else Color.White
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
