@@ -1,0 +1,53 @@
+{
+  "generated_at_utc": "2026-12-30T20:38:40.093789+00:00",
+  "summary": {
+    "total_unique_images": 19485,
+    "unique_real_images": 12376,
+    "unique_real_in_the_wild_images": 2379,
+    "unique_real_studio_cutout_images": 9997,
+    "unique_synthetic_pbr_images": 5609,
+    "unique_synthetic_procedural_images": 1200,
+    "unique_hard_negative_images": 300,
+    "usable_with_cube_bbox": 18492,
+    "usable_with_4corner_faces": 6809,
+    "usable_with_sticker_labels": 7101,
+    "unlabeled_real_images": 693,
+    "near_dup_clustered_pairs": 11269,
+    "total_rejected_entries": 8124,
+    "zero_leakage_verified": true
+  },
+  "by_source": {
+    "gh_itsyuimorii": 95,
+    "gh_phonght32": 801,
+    "hf_liujingyuan_test": 5609,
+    "hf_seandavidreed": 197,
+    "kaggle_aryan7004": 988,
+    "kaggle_bjoernjostein": 9997,
+    "kaggle_sank3t": 48,
+    "synthetic_procedural": 1200,
+    "synthetic_procedural_neg": 300,
+    "wikimedia_commons": 250
+  },
+  "by_domain": {
+    "real": 12376,
+    "synthetic_pbr": 5609,
+    "synthetic_procedural": 1500
+  },
+  "by_split_and_domain": {
+    "test:real": 402,
+    "test:synthetic_pbr": 885,
+    "test:synthetic_procedural": 290,
+    "train:real": 11604,
+    "train:synthetic_pbr": 3746,
+    "train:synthetic_procedural": 960,
+    "val:real": 370,
+    "val:synthetic_pbr": 978,
+    "val:synthetic_procedural": 250
+  },
+  "rejection_reasons": {
+    "disqualified_2d_diagram_not_photo:kaggle_pedrogazevedo27": 6816,
+    "disqualified_2x2_cube_not_3x3:gh_tik0": 519,
+    "exact_duplicate": 405,
+    "near_duplicate": 384
+  }
+}

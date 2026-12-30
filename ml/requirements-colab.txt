@@ -1,0 +1,13 @@
+# Pinned compatible dependencies for Google Colab GPU training (T4 / L4 / A100)
+# Do NOT install TensorFlow locally on Intel HD 630 PC without CUDA.
+tensorflow>=2.16.1,<2.19.0
+numpy>=1.26.4,<2.1.0
+pillow>=10.3.0
+pandas>=2.2.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+httpx>=0.27.0
+PyYAML>=6.0.1
+tqdm>=4.66.0
+# Optional (only used when ROBOFLOW_API_KEY secret is configured in Colab)
+roboflow>=1.1.45
