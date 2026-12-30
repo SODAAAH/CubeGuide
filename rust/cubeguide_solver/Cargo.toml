@@ -10,7 +10,7 @@ name = "cubeguide_solver"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rand = "0.8"
+rand = "0.10"
 lazy_static = "1.5.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
