@@ -36,7 +36,7 @@ jobs:
           java-version: "21"
 
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Run Kotlin JVM unit tests & assemble debug APK
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
