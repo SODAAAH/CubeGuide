@@ -127,9 +127,9 @@ All simulator QA runs feed **strictly rendered RGB pixels** through `ScanFrameSo
 
 | APK Deliverable | Build Type & Signing | Size | SHA-256 |
 | :--- | :--- | :---: | :--- |
-| `app/build/outputs/apk/release/app-arm64-v8a-release.apk` | Signed Release (`CN=CubeGuide`, R8, `arm64-v8a`) | `37.37 MB` (`39,189,336 B`) | `262ba552698c23de841f905ef44d424b7e413300724d4fae04373f7ac190574f` |
-| `app/build/outputs/apk/release/app-armeabi-v7a-release.apk` | Signed Release (`CN=CubeGuide`, R8, `armeabi-v7a`) | `34.57 MB` (`36,248,265 B`) | `d497d947f1d019022a58fec2db6defacee2803b4b3f47f60d2237f5752494c26` |
-| `app/build/outputs/apk/release/app-universal-release.apk` | Signed Release (`CN=CubeGuide`, R8, 4 ABIs) | `127.99 MB` (`134,212,033 B`) | `21e3473293c325516607ef5137d6ade5f8dcaa1b6b9b7ec19185304a1356d659` |
+| `app/build/outputs/apk/release/app-arm64-v8a-release.apk` | Signed Release `v1.4.0` (`CN=CubeGuide`, R8, `arm64-v8a`) | `37.37 MB` (`39,189,626 B`) | `10067eddec51481e9c1832e34e45e5273b7266abd42a330ea853c9a723871a93` |
+| `app/build/outputs/apk/release/app-armeabi-v7a-release.apk` | Signed Release `v1.4.0` (`CN=CubeGuide`, R8, `armeabi-v7a`) | `34.57 MB` (`36,248,551 B`) | `cf6a675c5dfcdf7c358c91ff29d9882fca2beb0598a931967ff1dcb1e3bfc562` |
+| `app/build/outputs/apk/release/app-universal-release.apk` | Signed Release `v1.4.0` (`CN=CubeGuide`, R8, 4 ABIs) | `127.99 MB` (`134,212,320 B`) | `9c52bdb1b202b61fea86b8f8e87f48f0a6d411fe3fc1314e7a53c104fb70293a` |
 | `app/build/outputs/apk/debug/app-debug.apk` | Debug (4 ABIs, test target) | `156.29 MB` (`163,886,955 B`) | `099b65f465f54ab4f96162c6c19fbea569144db73e2e6a202b5ddcd7141ff094` |
 
 - **Signed Release APK (`app-universal-release.apk`)**: Installed cleanly (`Success`), cold-launched `com.cubeguide.app/.MainActivity` cleanly (`Status: ok`, `PID=3209`, **`0` fatal crashes**), `apksigner verify` passed (`CN=CubeGuide`), both `.onnx` models verified **uncompressed** inside APK ZIP.

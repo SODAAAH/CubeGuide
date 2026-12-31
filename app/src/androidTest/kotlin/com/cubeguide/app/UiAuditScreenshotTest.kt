@@ -45,6 +45,8 @@ import com.cubeguide.app.ui.screens.HomeScreen
 import com.cubeguide.app.ui.screens.LearnScreen
 import com.cubeguide.app.ui.screens.ScannerScreen
 import com.cubeguide.app.ui.screens.SettingsScreen
+import com.cubeguide.app.ui.screens.SimulatorScreen
+import com.cubeguide.app.ui.screens.SimulatorUiState
 import com.cubeguide.app.ui.screens.SolveConfigScreen
 import com.cubeguide.app.ui.screens.SolvedScreen
 import com.cubeguide.app.ui.screens.VerificationScreen
@@ -162,7 +164,7 @@ class UiAuditScreenshotTest {
     @Before
     fun setupHost() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        inst.uiAutomation.executeShellCommand("mkdir -p $outRoot/home $outRoot/scanner $outRoot/verification $outRoot/solve-configuration $outRoot/ar-solving $outRoot/orientation-guidance $outRoot/completion $outRoot/history $outRoot/settings $outRoot/dialogs $outRoot/additional-screens").use { pfd ->
+        inst.uiAutomation.executeShellCommand("mkdir -p $outRoot/home $outRoot/simulator $outRoot/scanner $outRoot/verification $outRoot/solve-configuration $outRoot/ar-solving $outRoot/orientation-guidance $outRoot/completion $outRoot/history $outRoot/settings $outRoot/dialogs $outRoot/additional-screens").use { pfd ->
             ParcelFileDescriptor.AutoCloseInputStream(pfd).readBytes()
         }
         activeSlot = mutableStateOf(@Composable {})
@@ -295,6 +297,47 @@ class UiAuditScreenshotTest {
         }
         showAndCapture("home/home_colorblind_glyphs.png", 900L) {
             HomeScreen(UserPreferences(lightingTipDismissed = true, colorblindSymbols = true), sampleHistory, {}, {}, {}, {}, {}, {}, {})
+        }
+
+        // ============================================================
+        // A2. INTERACTIVE 3D CUBE SIMULATOR (Scrambled + Guided Rust Solve)
+        // ============================================================
+        val simEngine = com.cubeguide.app.simulator.CubeSimulatorEngine()
+        val simScrambledSnap = simEngine.scramble(seed = 202604L, moveCount = 18)
+        showAndCapture("simulator/simulator_scrambled.png", 1100L) {
+            SimulatorScreen(
+                state = SimulatorUiState(
+                    engineSnapshot = simScrambledSnap,
+                    aiStatusSummary = "Stage-A MobileNetV3 FP32 ONNX ready"
+                ),
+                showColorblindGlyphs = false,
+                onBack = {}, onApplyMove = {}, onScramble = {}, onUndo = {}, onRedo = {},
+                onResetSolved = {}, onReplayFromStart = {}, onSolve = {},
+                onGuidedNext = {}, onGuidedPrev = {}, onToggleAutoPlay = {},
+                onCycleSpeed = {}, onToggleQaDiagnostics = {}, onRunVirtualQa = {}, onTestInvalidState = {}
+            )
+        }
+        val simSolvedMoves = kotlinx.coroutines.runBlocking {
+            when (val out = com.cubeguide.app.solver.CubeSolverRepository().solve(simScrambledSnap.currentState, SolveMode.FAST_PRACTICAL, 350L, 2)) {
+                is com.cubeguide.app.solver.SolveOutcome.Success -> out.moves
+                else -> CubeMove.parseSequence("R U' F2 D L' B2 U2 R' F D2 L U'")
+            }
+        }
+        simEngine.loadGuidedSolution(simSolvedMoves)
+        val simGuidedSnap = simEngine.snapshot
+        showAndCapture("simulator/simulator_guided_solve.png", 1100L) {
+            SimulatorScreen(
+                state = SimulatorUiState(
+                    engineSnapshot = simGuidedSnap,
+                    solveLatencyMs = 18L,
+                    aiStatusSummary = "Stage-A MobileNetV3 FP32 ONNX ready"
+                ),
+                showColorblindGlyphs = false,
+                onBack = {}, onApplyMove = {}, onScramble = {}, onUndo = {}, onRedo = {},
+                onResetSolved = {}, onReplayFromStart = {}, onSolve = {},
+                onGuidedNext = {}, onGuidedPrev = {}, onToggleAutoPlay = {},
+                onCycleSpeed = {}, onToggleQaDiagnostics = {}, onRunVirtualQa = {}, onTestInvalidState = {}
+            )
         }
 
         // ============================================================

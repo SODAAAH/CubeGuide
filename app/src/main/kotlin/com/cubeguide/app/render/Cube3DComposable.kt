@@ -92,7 +92,9 @@ fun InteractiveCube3D(
         scale == 0f
     }
 
-    val renderer = remember(ambientAutoSpin, emeraldCelebrationHalo, targetViewportFill, resolvedGraphicsPath, resolvedCompactAtlas) {
+    // Never recreate Cube3DRenderer after AndroidView.factory binds it to GLTextureView;
+    // update dynamic visual flags (ambientAutoSpin, emeraldCelebrationHalo, targetViewportFill) in LaunchedEffect.
+    val renderer = remember {
         Cube3DRenderer(
             backgroundColor = backgroundColor,
             ambientAutoSpin = ambientAutoSpin,
@@ -137,7 +139,10 @@ fun InteractiveCube3D(
         animationSpeed,
         oneShotDemo,
         animationPaused,
-        reduceMotion
+        reduceMotion,
+        ambientAutoSpin,
+        emeraldCelebrationHalo,
+        targetViewportFill
     ) {
         renderer.cubeState = cubeState
         renderer.lowConfidenceIndices = lowConfidenceIndices
@@ -153,6 +158,9 @@ fun InteractiveCube3D(
         renderer.oneShotDemo = oneShotDemo
         renderer.animationPaused = animationPaused
         renderer.reduceMotion = reduceMotion
+        renderer.ambientAutoSpin = ambientAutoSpin
+        renderer.emeraldCelebrationHalo = emeraldCelebrationHalo
+        renderer.targetViewportFill = targetViewportFill
         renderer.onDemoAnimationComplete = {
             val cb = latestOnComplete
             if (cb != null) {

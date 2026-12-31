@@ -96,9 +96,9 @@ data class CubeCameraFraming(
  */
 class Cube3DRenderer(
     private val backgroundColor: FloatArray = floatArrayOf(0.039f, 0.051f, 0.071f, 1.0f), // #0A0D12
-    private val ambientAutoSpin: Boolean = false,
-    private val emeraldCelebrationHalo: Boolean = false,
-    private val targetViewportFill: Float = 0.56f,
+    @Volatile var ambientAutoSpin: Boolean = false,
+    @Volatile var emeraldCelebrationHalo: Boolean = false,
+    @Volatile var targetViewportFill: Float = 0.56f,
     private val requestedGraphicsPath: GraphicsPath = GraphicsPath.ENHANCED_GLES3,
     private val useCompactGlyphAtlas: Boolean = requestedGraphicsPath == GraphicsPath.BASELINE_GLES2,
     @Volatile var targetFps: Int = 0,

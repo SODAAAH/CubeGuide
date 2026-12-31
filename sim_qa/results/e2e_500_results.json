@@ -6,7 +6,7 @@
   "exact_54_sticker_state_match": 21,
   "rust_solved_and_verified_against_ground_truth": 21,
   "end_to_end_solve_success_rate": 0.0420,
-  "scan_6face_mean_ms": 367.90,
-  "scan_6face_p95_ms": 538.17,
+  "scan_6face_mean_ms": 263.93,
+  "scan_6face_p95_ms": 337.98,
   "failure_breakdown": {"DETECTION_FAILURE": 79, "FACE_CAPTURE_INCOMPLETE": 400}
 }
