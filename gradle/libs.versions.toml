@@ -15,7 +15,7 @@ junit = "4.13.2"
 kotlin = "2.3.20"
 kotlinxSerialization = "1.8.1"
 onnxruntime = "1.32.0"
-opencv = "4.12.0"
+opencv = "5.1.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidxCore" }
