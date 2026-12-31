@@ -16,35 +16,11 @@
 
 <p align="center">
   <a href="#download">Download</a> ·
-  <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
-
----
-
-## Screenshots
-
-> Fresh **`v1.4.0`** captures rendered on Android 16 (`1220×2712`, `UiAuditScreenshotTest`). Emulator screenshots show real app UI and 3D rendering; see [SIMULATOR_AND_AI_QA_REPORT.md](SIMULATOR_AND_AI_QA_REPORT.md) and [TEST_RESULTS.md](TEST_RESULTS.md) for test details.
-
-| Home | 3D Cube Simulator | Simulator Guided Solve | Full-Frame Scanner |
-| :---: | :---: | :---: | :---: |
-| <img src="screenshots/home.png" width="200" alt="Home screen with Start Scanning and 3D Cube Simulator" /> | <img src="screenshots/simulator.png" width="200" alt="Interactive 3D Rubik's Cube Simulator scrambled state" /> | <img src="screenshots/simulator-solving.png" width="200" alt="3D Cube Simulator showing step-by-step guided solve with 3D arrow" /> | <img src="screenshots/scanner-detected.png" width="200" alt="Full-frame camera cube detection" /> |
-
-| Scan Progress (3/6) | 3D Verification | Solve Options | Live AR Solving |
-| :---: | :---: | :---: | :---: |
-| <img src="screenshots/scanner-progress.png" width="200" alt="Scan any 6 faces in any order" /> | <img src="screenshots/verification.png" width="200" alt="Interactive 3D cube check and tap-to-fix colors" /> | <img src="screenshots/solve-config.png" width="200" alt="Fast Solve and Fewest Moves options" /> | <img src="screenshots/ar-solving.png" width="200" alt="Live AR solving with curved 3D turn arrows" /> |
-
-<details>
-<summary>More screens (Expanded 3D Demo, Orientation Helper, Solved, History, Settings)</summary>
-
-| Expanded 3D Demo | Orientation Helper | Solved Summary | Solve History | Settings |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="screenshots/ar-demo-expanded.png" width="180" alt="Large interactive 3D move demo" /> | <img src="screenshots/orientation-assistant.png" width="180" alt="Step-by-step cube rotation helper" /> | <img src="screenshots/solved.png" width="180" alt="Solved celebration summary" /> | <img src="screenshots/history.png" width="180" alt="Offline solve history" /> | <img src="screenshots/settings.png" width="180" alt="Settings and hardware info" /> |
-
-</details>
 
 ---
 
