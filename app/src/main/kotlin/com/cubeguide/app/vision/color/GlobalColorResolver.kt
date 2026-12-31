@@ -36,6 +36,12 @@ data class CalibratedColorProfile(
     )
 
     fun classifySingle(raw: CieLab): Pair<CubeColor, Double> {
+        val (color, _, margin) = classifySingleWithMetrics(raw)
+        return color to margin
+    }
+
+    /** Returns (bestColor, bestDeltaE2000, marginToSecondBest). */
+    fun classifySingleWithMetrics(raw: CieLab): Triple<CubeColor, Double, Double> {
         val norm = normalize(raw)
         var bestColor = CubeColor.WHITE
         var bestDe = Double.POSITIVE_INFINITY
@@ -50,20 +56,21 @@ data class CalibratedColorProfile(
                 secondDe = de
             }
         }
-        return bestColor to (secondDe - bestDe)
+        return Triple(bestColor, bestDe, secondDe - bestDe)
     }
 
     companion object {
         /**
          * Canonical sRGB-derived fallback centroids used only for provisional live preview
          * before all 6 faces have been scanned globally.
+         * Lemon yellow + vivid orange keep bright stickerless orange from collapsing into yellow.
          */
         val DEFAULT_PROVISIONAL = CalibratedColorProfile(
             centroids = mapOf(
                 CubeColor.WHITE to CieLab.fromRgb(245, 245, 245),
-                CubeColor.YELLOW to CieLab.fromRgb(245, 210, 20),
+                CubeColor.YELLOW to CieLab.fromRgb(235, 228, 25),
                 CubeColor.RED to CieLab.fromRgb(205, 30, 35),
-                CubeColor.ORANGE to CieLab.fromRgb(245, 115, 20),
+                CubeColor.ORANGE to CieLab.fromRgb(255, 138, 35),
                 CubeColor.GREEN to CieLab.fromRgb(20, 155, 65),
                 CubeColor.BLUE to CieLab.fromRgb(25, 85, 215)
             ),

@@ -385,63 +385,65 @@ class Cube3DRenderer(
         uArrowSweepLoc = GLES20.glGetUniformLocation(arrowProgram, "uSweepPhase")
         uArrowIsOutlineLoc = GLES20.glGetUniformLocation(arrowProgram, "uIsOutline")
 
+        // Cube spans [-1.5, 1.5]^3; corner diagonal radius = 1.5 * sqrt(2) = 2.121.
+        // Keep arrow inner edge >= 2.12 so zero triangles slice through cube corners!
         val segs = if (useEnhanced) 32 else 18
         val (qBuf, qCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.24f,
-            ribbonHalfWidth = 0.27f,
-            sweepDeg = 138f,
+            radius = 2.40f,
+            ribbonHalfWidth = 0.115f,
+            sweepDeg = 118f,
             doubleHead = false,
             segments = segs
         )
         quarterArrowBuf = qBuf
         quarterArrowCount = qCnt
         val (qOutBuf, qOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.24f,
-            ribbonHalfWidth = 0.27f,
-            sweepDeg = 138f,
+            radius = 2.40f,
+            ribbonHalfWidth = 0.115f,
+            sweepDeg = 118f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.095f
+            outlineExpand = 0.035f
         )
         quarterOutlineBuf = qOutBuf
         quarterOutlineCount = qOutCnt
 
         val (hBuf, hCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.26f,
-            ribbonHalfWidth = 0.27f,
-            sweepDeg = 202f,
-            doubleHead = true,
+            radius = 2.44f,
+            ribbonHalfWidth = 0.115f,
+            sweepDeg = 192f,
+            doubleHead = false,
             segments = segs
         )
         halfArrowBuf = hBuf
         halfArrowCount = hCnt
         val (hOutBuf, hOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.26f,
-            ribbonHalfWidth = 0.27f,
-            sweepDeg = 202f,
-            doubleHead = true,
+            radius = 2.44f,
+            ribbonHalfWidth = 0.115f,
+            sweepDeg = 192f,
+            doubleHead = false,
             segments = segs,
-            outlineExpand = 0.095f
+            outlineExpand = 0.035f
         )
         halfOutlineBuf = hOutBuf
         halfOutlineCount = hOutCnt
 
         val (wBuf, wCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.62f,
-            ribbonHalfWidth = 0.30f,
-            sweepDeg = 165f,
+            radius = 2.66f,
+            ribbonHalfWidth = 0.130f,
+            sweepDeg = 155f,
             doubleHead = false,
             segments = segs
         )
         wholeCubeArrowBuf = wBuf
         wholeCubeArrowCount = wCnt
         val (wOutBuf, wOutCnt) = CurvedArrowOverlayRenderer.buildCurvedRibbonArrow(
-            radius = 2.62f,
-            ribbonHalfWidth = 0.30f,
-            sweepDeg = 165f,
+            radius = 2.66f,
+            ribbonHalfWidth = 0.130f,
+            sweepDeg = 155f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.105f
+            outlineExpand = 0.040f
         )
         wholeCubeOutlineBuf = wOutBuf
         wholeCubeOutlineCount = wOutCnt
@@ -558,10 +560,16 @@ class Cube3DRenderer(
                 onDemoAnimationComplete?.invoke()
             }
         } else {
+            val cycleSec = durationSec + 0.75f
             if (!animationPaused && !reduceMotion) {
-                animPhaseSec = (animPhaseSec + dt) % durationSec
+                animPhaseSec = (animPhaseSec + dt) % cycleSec
             }
-            easedT = evaluateOneShotPhase(animPhaseSec, durationSec, reduceMotion).easedProgress
+            val eval = evaluateOneShotPhase(animPhaseSec, durationSec, reduceMotion)
+            easedT = eval.easedProgress
+            if (eval.isComplete && !completionNotified) {
+                completionNotified = true
+                onDemoAnimationComplete?.invoke()
+            }
         }
 
         val arrowSweepPhase = if (animationPaused || reduceMotion) {
@@ -646,7 +654,8 @@ class Cube3DRenderer(
                 r = wc[0], g = wc[1], b = wc[2]
             )
         } else if (move != null && quarterArrowBuf != null && halfArrowBuf != null && quarterOutlineBuf != null && halfOutlineBuf != null) {
-            CurvedArrowOverlayRenderer.buildLayerArrowTransform(move, layerOffset = 1.06f, out = arrowTransform)
+            val layerOffset = if (move.face == Face.F || move.face == Face.B) 1.56f else 1.06f
+            CurvedArrowOverlayRenderer.buildLayerArrowTransform(move, layerOffset = layerOffset, out = arrowTransform)
             val core = if (isCorrectionMove) ArrowContrastMetrics.WARNING_AMBER else ArrowContrastMetrics.ELECTRIC_CYAN_CORE
             val buf = if (move.isHalfTurn) halfArrowBuf!! else quarterArrowBuf!!
             val cnt = if (move.isHalfTurn) halfArrowCount else quarterArrowCount

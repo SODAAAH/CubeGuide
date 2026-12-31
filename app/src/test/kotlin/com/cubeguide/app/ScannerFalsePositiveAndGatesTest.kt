@@ -3,10 +3,12 @@ package com.cubeguide.app
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.Face
 import com.cubeguide.app.vision.tracking.CubeScanPipeline
+import com.cubeguide.app.vision.tracking.GridStructureMetrics
 import com.cubeguide.app.vision.tracking.ManualCaptureDecision
 import com.cubeguide.app.vision.tracking.PatchRgb
 import com.cubeguide.app.vision.tracking.Pt2D
 import com.cubeguide.app.vision.tracking.QuadGeometry
+import com.cubeguide.app.vision.tracking.RecognitionConfidenceReport
 import com.cubeguide.app.vision.tracking.ScannerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -320,6 +322,75 @@ class ScannerFalsePositiveAndGatesTest {
         assertEquals(ScannerState.LOW_CONFIDENCE, fb.scannerState)
         assertTrue("Hint should mention glare: ${fb.hintMessage}", fb.hintMessage.contains("glare", ignoreCase = true))
         assertZeroAutoCaptureOverWindow(pipeline, alignedQuad(), glarePatch, "Glare-covered cube")
+    }
+
+    @Test
+    fun scenario9b_brightEvenlyLitWhiteStickerDoesNotTriggerFalseGlareRejection() {
+        val brightWhitePatch = renderCubeFacePatch(
+            listOf(
+                CubeColor.WHITE, CubeColor.RED, CubeColor.GREEN,
+                CubeColor.BLUE, CubeColor.WHITE, CubeColor.ORANGE,
+                CubeColor.YELLOW, CubeColor.WHITE, CubeColor.BLUE
+            ),
+            stickered = true
+        )
+        // Bright indoor daylight white sticker RGB(251, 251, 250) must NOT trigger false glare rejection
+        val cell = brightWhitePatch.width / 3
+        for (idx in listOf(0, 4, 7)) {
+            val r0 = (idx / 3) * cell + 14
+            val c0 = (idx % 3) * cell + 14
+            for (y in r0 until (r0 + cell - 28)) {
+                for (x in c0 until (c0 + cell - 28)) {
+                    val o = (y * brightWhitePatch.width + x) * 3
+                    brightWhitePatch.rgb[o] = 251.toByte()
+                    brightWhitePatch.rgb[o + 1] = 251.toByte()
+                    brightWhitePatch.rgb[o + 2] = 250.toByte()
+                }
+            }
+        }
+        val pipeline = CubeScanPipeline()
+        val eval = pipeline.evaluateCandidateStatic(alignedQuad(), brightWhitePatch)
+        assertTrue("Bright clean white sticker must pass Gate 4 without false glare: ${eval.qualityFailureReason}", eval.gate4Ok)
+    }
+
+    @Test
+    fun scenario9c_vividSpeedcubeFaceWithProvisionalShiftMeetsAutoCaptureConfidence() {
+        // Real speedcube / warm-lit neon orange or green face can sit at ΔE00 ~ 19-21 from static
+        // DEFAULT_PROVISIONAL sRGB centroids before 6-face global calibration while still being
+        // 100% known (0 unknown), high-margin, crisp 12/12 grid, and steady (hold=1.0).
+        val quad = alignedQuad()
+        val grid = GridStructureMetrics(
+            validBoundaries = 12,
+            totalBoundaries = 12,
+            meanCoreLabStd = 1.2,
+            maxCoreLabStd = 2.5,
+            uniformCellsCount = 9,
+            distinctCubeColorClusters = 1,
+            passed = true,
+            reason = "Valid 3x3 grid"
+        )
+        val classes = List(9) {
+            com.cubeguide.app.vision.color.StickerColorClassification(
+                color = CubeColor.ORANGE,
+                deltaE = 20.5,
+                margin = 7.5,
+                isConfident = true
+            )
+        }
+        val report = RecognitionConfidenceReport.compute(
+            quad = quad,
+            grid = grid,
+            classifications = classes,
+            centerGlareRatio = 0f,
+            centerSeparationDeltaE = 45.0,
+            topEdgeAngleJitterRad = 0.0,
+            interFrameMaxDeltaE = 0.5,
+            holdProgress = 1.0f
+        )
+        assertTrue(
+            "Valid vivid speedcube face (0 unknown, 12/12 grid) must not stall at hold=1.0: $report",
+            report.meetsAutoCapture()
+        )
     }
 
     @Test

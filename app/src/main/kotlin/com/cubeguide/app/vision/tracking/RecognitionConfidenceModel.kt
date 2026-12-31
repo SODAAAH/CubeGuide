@@ -118,10 +118,10 @@ data class RecognitionConfidenceReport(
             val unknownCount = classifications.count { it.isUnknown }
             val knownFrac = (9 - unknownCount) / 9.0
             val avgMargin = if (classifications.isNotEmpty()) {
-                classifications.map { (it.margin / 10.0).coerceIn(0.0, 1.0) }.average()
+                classifications.map { (it.margin / 8.0).coerceIn(0.0, 1.0) }.average()
             } else 0.0
             val avgDeScore = if (classifications.isNotEmpty()) {
-                classifications.map { (1.0 - (it.deltaE / 28.0)).coerceIn(0.0, 1.0) }.average()
+                classifications.map { (1.0 - (it.deltaE / 36.0)).coerceIn(0.0, 1.0) }.average()
             } else 0.0
             val stickerConf = (knownFrac * knownFrac * (0.45 * avgMargin + 0.55 * avgDeScore)).toFloat().coerceIn(0f, 1f)
 

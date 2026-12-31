@@ -1,0 +1,76 @@
+{
+  "experiment_name": "cubeguide_mbv3_small_320_exp2",
+  "preprocessing_contract": "single_external_rescaling_minus1_1_include_preprocessing_false",
+  "include_preprocessing": false,
+  "freeze_backbone": true,
+  "checkpoint_subdir": "checkpoints_exp2",
+  "export_subdir": "exports_exp2",
+  "seed": 42,
+  "input_size": 320,
+  "alpha": 0.75,
+  "max_faces": 4,
+  "num_sticker_classes": 7,
+  "sticker_classes": ["white", "yellow", "red", "orange", "blue", "green", "unknown"],
+  "batch_size": 32,
+  "epochs": 5,
+  "notes": "Controlled Stage 1 Experiment 2 config (frozen ImageNet backbone, single external [-1,1] normalization, include_preprocessing=False, slot-index val matching). Do NOT launch 60 epochs until controlled run curves pass review. Never resume from Experiment 1 checkpoints (best_model.keras / ckpt-12 / ckpt-13).",
+  "initial_learning_rate": 0.001,
+  "min_learning_rate": 0.00001,
+  "weight_decay": 0.0001,
+  "early_stopping_patience": 12,
+  "use_mixed_precision_on_gpu": true,
+  "train_val_test_split": [0.70, 0.15, 0.15],
+  "sample_weights": {
+    "real_in_the_wild": 2.0,
+    "studio_cutout": 0.35,
+    "synthetic_pbr": 1.2,
+    "synthetic_procedural": 1.0,
+    "hard_negative": 1.5
+  },
+  "sampling": {
+    "strategy": "domain_balanced",
+    "epoch_size": 6400,
+    "studio_cutout_share": 0.16,
+    "real_in_the_wild_share": 0.22,
+    "synthetic_pbr_share": 0.42,
+    "synthetic_procedural_share": 0.12,
+    "hard_negative_share": 0.08
+  },
+  "loss_weights": {
+    "face_presence_bce": 2.0,
+    "face_occlusion_mse": 1.0,
+    "face_landmark_conf_bce": 0.8,
+    "face_corner_wing": 6.0,
+    "cube_bbox_l1": 2.0,
+    "cube_presence_bce": 1.5,
+    "sticker_ce": 0.8
+  },
+  "augmentation": {
+    "perspective_jitter": 0.05,
+    "max_rotation_deg": 25.0,
+    "brightness_range": [0.65, 1.35],
+    "contrast_range": [0.75, 1.30],
+    "shadow_prob": 0.35,
+    "glare_prob": 0.25,
+    "blur_prob": 0.20,
+    "noise_std_range": [0.0, 12.0],
+    "cutout_prob": 0.20,
+    "mask_stickers_on_horizontal_flip": true
+  },
+  "export": {
+    "model_asset_path": "models/cubeguide_mbv3_small_320_int8.tflite",
+    "fp32_filename": "cubeguide_mbv3_small_320_fp32.tflite",
+    "int8_filename": "cubeguide_mbv3_small_320_int8.tflite",
+    "representative_samples": 300,
+    "max_int8_size_mb": 10.0,
+    "target_int8_size_mb": 3.5
+  },
+  "promotion_gates": {
+    "min_real_test_images": 150,
+    "min_cube_precision": 0.90,
+    "min_cube_recall": 0.85,
+    "max_hard_neg_fp_rate": 0.02,
+    "max_corner_nme": 0.06,
+    "max_int8_size_mb": 10.0
+  }
+}

@@ -5,6 +5,7 @@ import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.model.CubeValidator
 import com.cubeguide.app.model.Face
 import com.cubeguide.app.model.ValidationResult
+import com.cubeguide.app.vision.color.CalibratedColorProfile
 import com.cubeguide.app.vision.color.CieLab
 import com.cubeguide.app.vision.color.FaceLabObservation
 import com.cubeguide.app.vision.color.GlobalColorResolver
@@ -89,5 +90,26 @@ class ColorScienceAndResolverTest {
         assertEquals(groundTruth, resolved.cubeState)
         assertTrue(CubeValidator.validate(resolved.cubeState) is ValidationResult.Valid)
         assertTrue("Centers must be well separated", resolved.minCenterSeparation > 15.0)
+    }
+
+    @Test
+    fun defaultProvisionalSeparatesLitStickerlessOrangeFromShadowedYellow() {
+        val profile = CalibratedColorProfile.DEFAULT_PROVISIONAL
+        val samples = listOf(
+            "lit orange F00" to Triple(255, 188, 97) to CubeColor.ORANGE,
+            "lit orange F12" to Triple(255, 184, 92) to CubeColor.ORANGE,
+            "shadowed orange D01" to Triple(203, 100, 33) to CubeColor.ORANGE,
+            "front orange F10" to Triple(227, 111, 43) to CubeColor.ORANGE,
+            "front orange F22" to Triple(227, 107, 42) to CubeColor.ORANGE,
+            "shadowed yellow D11" to Triple(181, 150, 40) to CubeColor.YELLOW,
+            "shadowed yellow D12" to Triple(177, 152, 39) to CubeColor.YELLOW,
+            "front yellow F20" to Triple(198, 165, 49) to CubeColor.YELLOW,
+            "shadowed red D00" to Triple(126, 40, 23) to CubeColor.RED
+        )
+        for ((meta, expected) in samples) {
+            val (label, rgb) = meta
+            val (actual, _) = profile.classifySingle(CieLab.fromRgb(rgb.first, rgb.second, rgb.third))
+            assertEquals("Wrong provisional color for $label RGB=$rgb", expected, actual)
+        }
     }
 }

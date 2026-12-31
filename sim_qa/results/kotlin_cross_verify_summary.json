@@ -1,0 +1,6 @@
+{
+  "valid_states_verified_in_kotlin": 1200,
+  "kotlin_python_scramble_parity_exact": "991/991",
+  "rust_solutions_replayed_to_solved_in_kotlin": 1200,
+  "invalid_states_rejected_in_kotlin": "200/200"
+}

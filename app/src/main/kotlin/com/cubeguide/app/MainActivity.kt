@@ -22,6 +22,7 @@ import com.cubeguide.app.ui.screens.HomeScreen
 import com.cubeguide.app.ui.screens.LearnScreen
 import com.cubeguide.app.ui.screens.ScannerScreen
 import com.cubeguide.app.ui.screens.SettingsScreen
+import com.cubeguide.app.ui.screens.SimulatorScreen
 import com.cubeguide.app.ui.screens.SolveConfigScreen
 import com.cubeguide.app.ui.screens.SolvedScreen
 import com.cubeguide.app.ui.screens.VerificationScreen
@@ -60,6 +61,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
     val solveConfigState by vm.solveConfig.collectAsState()
     val arSolvingState by vm.arSolving.collectAsState()
     val solvedSummary by vm.solvedSummary.collectAsState()
+    val simulatorState by vm.simulator.collectAsState()
 
     BackHandler(enabled = screen != AppScreen.HOME) {
         when (screen) {
@@ -67,7 +69,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             AppScreen.VERIFICATION -> vm.navigateTo(if (verificationState.fromCameraScan) AppScreen.SCANNER else AppScreen.HOME)
             AppScreen.SOLVE_CONFIG -> vm.navigateTo(AppScreen.VERIFICATION)
             AppScreen.AR_SOLVING -> vm.navigateTo(AppScreen.SOLVE_CONFIG)
-            AppScreen.SOLVED, AppScreen.HISTORY, AppScreen.SETTINGS, AppScreen.LEARN -> vm.navigateTo(AppScreen.HOME)
+            AppScreen.SOLVED, AppScreen.HISTORY, AppScreen.SETTINGS, AppScreen.LEARN, AppScreen.SIMULATOR -> vm.navigateTo(AppScreen.HOME)
             AppScreen.HOME -> Unit
         }
     }
@@ -77,6 +79,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             preferences = preferences,
             recentSolves = history,
             onStartScanning = { vm.startNewScan() },
+            onOpenSimulator = { vm.openSimulator() },
             onManualInput = { vm.openManualCubeSetup(scrambled = false) },
             onOpenHistory = { vm.navigateTo(AppScreen.HISTORY) },
             onOpenSettings = { vm.navigateTo(AppScreen.SETTINGS) },
@@ -153,6 +156,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             onCycleAnimationSpeed = vm::cycleAnimationSpeed,
             onToggleDemoPaused = vm::toggleDemoPaused,
             onToggleDemoExpanded = vm::toggleDemoExpanded,
+            onDismissOrientationAssistant = vm::dismissOrientationAssistant,
             onRecalibrate = vm::recalibrateTracking,
             onRescan = { vm.startNewScan() },
             onExit = { vm.navigateTo(AppScreen.HOME) }
@@ -189,6 +193,26 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
 
         AppScreen.LEARN -> LearnScreen(
             onBack = { vm.navigateTo(AppScreen.HOME) }
+        )
+
+        AppScreen.SIMULATOR -> SimulatorScreen(
+            state = simulatorState,
+            showColorblindGlyphs = preferences.colorblindSymbols,
+            onBack = { vm.navigateTo(AppScreen.HOME) },
+            onApplyMove = vm::simulatorApplyMove,
+            onScramble = vm::simulatorScramble,
+            onUndo = vm::simulatorUndo,
+            onRedo = vm::simulatorRedo,
+            onResetSolved = vm::simulatorResetSolved,
+            onReplayFromStart = vm::simulatorReplayFromStart,
+            onSolve = vm::simulatorSolve,
+            onGuidedNext = vm::simulatorGuidedNext,
+            onGuidedPrev = vm::simulatorGuidedPrev,
+            onToggleAutoPlay = vm::simulatorToggleAutoPlay,
+            onCycleSpeed = vm::simulatorCycleSpeed,
+            onToggleQaDiagnostics = vm::simulatorToggleQaDiagnostics,
+            onRunVirtualQa = vm::simulatorRunVirtualQa,
+            onTestInvalidState = vm::simulatorTestInvalidState
         )
     }
 }

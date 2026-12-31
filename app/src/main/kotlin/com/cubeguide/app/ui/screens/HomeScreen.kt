@@ -27,12 +27,14 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +61,7 @@ fun HomeScreen(
     preferences: UserPreferences,
     recentSolves: List<SolveHistoryRecord>,
     onStartScanning: () -> Unit,
+    onOpenSimulator: () -> Unit = {},
     onManualInput: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -246,7 +249,33 @@ fun HomeScreen(
             )
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
+
+        // Interactive 3D Rubik's Cube Simulator button
+        OutlinedButton(
+            onClick = onOpenSimulator,
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, CubeGuideColors.AccentCyan.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .semantics { contentDescription = "Open 3D Cube Simulator" }
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ViewInAr,
+                contentDescription = null,
+                tint = CubeGuideColors.AccentCyan,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "3D Cube Simulator",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = CubeGuideColors.TextPrimary
+            )
+        }
+
+        Spacer(Modifier.height(4.dp))
 
         // Secondary quiet action for manual cube entry (dark rooms / no physical cube)
         TextButton(

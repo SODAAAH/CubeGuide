@@ -38,6 +38,7 @@ sys.path.insert(0, str(REPO_ROOT / "ml"))
 from train_mobilenetv3_cube_keypoints import (  # noqa: E402
     SampleRecord,
     compute_corner_nme,
+    order_face_corners_cw_tl_norm,
     load_manifest_jsonl,
     load_resized_rgb,
 )
@@ -164,7 +165,7 @@ def evaluate_predictions_on_records(
                     face_tp += 1
                     iou50_hits += 1
                     gt_f = rec.faces[best_j]
-                    err = compute_corner_nme(p_pts, gt_f.corners_norm)
+                    err = compute_corner_nme(p_pts, order_face_corners_cw_tl_norm(gt_f.corners_norm))
                     nmes.append(err)
                     if gt_f.occlusion_score == 0.0:
                         nmes_unocc.append(err)

@@ -24,6 +24,11 @@ import com.cubeguide.app.solver.SolveOutcome
 import com.cubeguide.app.solver.SolveProgress
 import com.cubeguide.app.system.AdaptiveRuntimeProfile
 import com.cubeguide.app.system.ThermalStateSnapshot
+import com.cubeguide.app.simulator.AndroidArMoveFrameObserver
+import com.cubeguide.app.simulator.AndroidScanPipelineDriver
+import com.cubeguide.app.simulator.CubeSimulatorEngine
+import com.cubeguide.app.simulator.SimulatorApplicationQaHarness
+import com.cubeguide.app.ui.screens.SimulatorUiState
 import com.cubeguide.app.vision.camera.CameraHardwareProfile
 import com.cubeguide.app.vision.camera.NormPoint
 import com.cubeguide.app.vision.color.CalibratedColorProfile
@@ -60,7 +65,8 @@ enum class AppScreen {
     SOLVED,
     HISTORY,
     SETTINGS,
-    LEARN
+    LEARN,
+    SIMULATOR
 }
 
 data class ScannerUiState(
@@ -123,6 +129,7 @@ data class ArSolvingUiState(
     val miniCubeExpanded: Boolean = false,
     val trackedQuadPreviewNorm: List<NormPoint>? = null,
     val lastOrientationMatchScore: Int = 0,
+    val lastObservedOrientation: CubeOrientation? = null,
     val showOrientationAssistant: Boolean = false,
     val orientationAssistantDismissedManually: Boolean = false,
     val showObservedWrongCube: Boolean = false,
@@ -224,7 +231,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _solvedSummary = MutableStateFlow(SolvedSummaryUiState())
     val solvedSummary: StateFlow<SolvedSummaryUiState> = _solvedSummary.asStateFlow()
 
-    private val moveVerifier = MoveVerificationMachine()
+    // Strictly isolated 3D Simulator state — NEVER contaminates real camera scan or user solve history
+    private val simulatorEngine = CubeSimulatorEngine()
+    private val _simulator = MutableStateFlow(SimulatorUiState(engineSnapshot = simulatorEngine.snapshot))
+    val simulator: StateFlow<SimulatorUiState> = _simulator.asStateFlow()
+    private var simulatorSeedCounter: Long = 202601L
+    private var simulatorJob: Job? = null
+
+    // Keep Front/Top reference grip stable during solving instead of flipping mid-rotation;
+    // verification still matches S_t / S_{t+1} across all 24 orientations.
+    private val moveVerifier = MoveVerificationMachine(autoRemapOrientation = false)
     private val orientationMachine = OrientationGuidanceMachine(settleWindowMs = 260L)
     private var solveJob: Job? = null
     private var arTimerJob: Job? = null
@@ -287,6 +303,188 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             fromCameraScan = false
         )
         _screen.value = AppScreen.VERIFICATION
+    }
+
+    // ---- Interactive 3D Simulator & Isolated Virtual QA ----
+
+    fun openSimulator() {
+        _simulator.update {
+            it.copy(
+                engineSnapshot = simulatorEngine.snapshot,
+                aiStatusSummary = buildAiDetectorSummary()
+            )
+        }
+        _screen.value = AppScreen.SIMULATOR
+    }
+
+    fun simulatorApplyMove(move: CubeMove) {
+        val snap = simulatorEngine.applyMove(move)
+        _simulator.update {
+            it.copy(engineSnapshot = snap, isAutoPlaying = false, solveLatencyMs = null)
+        }
+    }
+
+    fun simulatorScramble() {
+        val seed = simulatorSeedCounter++
+        val snap = simulatorEngine.scramble(seed = seed, moveCount = 18)
+        _simulator.update {
+            it.copy(engineSnapshot = snap, isAutoPlaying = false, solveLatencyMs = null)
+        }
+    }
+
+    fun simulatorUndo() {
+        if (simulatorEngine.undo()) {
+            _simulator.update { it.copy(engineSnapshot = simulatorEngine.snapshot, isAutoPlaying = false) }
+        }
+    }
+
+    fun simulatorRedo() {
+        if (simulatorEngine.redo()) {
+            _simulator.update { it.copy(engineSnapshot = simulatorEngine.snapshot, isAutoPlaying = false) }
+        }
+    }
+
+    fun simulatorResetSolved() {
+        val snap = simulatorEngine.resetToSolved()
+        _simulator.update {
+            it.copy(engineSnapshot = snap, isAutoPlaying = false, solveLatencyMs = null)
+        }
+    }
+
+    fun simulatorReplayFromStart() {
+        val snap = simulatorEngine.resetToScrambleStart()
+        _simulator.update { it.copy(engineSnapshot = snap, isAutoPlaying = false) }
+    }
+
+    fun simulatorSolve() {
+        val cur = simulatorEngine.snapshot
+        if (cur.isSolved || !cur.isValid) return
+        simulatorJob?.cancel()
+        _simulator.update { it.copy(isSolving = true, isAutoPlaying = false) }
+        simulatorJob = viewModelScope.launch {
+            val outcome = solver.solve(
+                state = cur.currentState,
+                mode = SolveMode.FAST_PRACTICAL,
+                budgetMs = 300L,
+                maxThreads = deviceCaps.currentProfile.fastSolverThreads
+            )
+            when (outcome) {
+                is SolveOutcome.Success -> {
+                    simulatorEngine.loadGuidedSolution(outcome.moves)
+                    _simulator.update {
+                        it.copy(
+                            engineSnapshot = simulatorEngine.snapshot,
+                            isSolving = false,
+                            solveLatencyMs = outcome.elapsedMs
+                        )
+                    }
+                }
+                is SolveOutcome.Failure -> {
+                    _simulator.update {
+                        it.copy(
+                            engineSnapshot = simulatorEngine.snapshot.copy(lastError = outcome.message),
+                            isSolving = false
+                        )
+                    }
+                }
+                is SolveOutcome.Cancelled -> {
+                    _simulator.update { it.copy(isSolving = false) }
+                }
+            }
+        }
+    }
+
+    fun simulatorGuidedNext() {
+        val res = simulatorEngine.stepGuidedForwardVerified()
+        val snap = simulatorEngine.snapshot
+        _simulator.update {
+            it.copy(
+                engineSnapshot = snap,
+                isAutoPlaying = if (!res.succeeded || snap.guidedComplete) false else it.isAutoPlaying
+            )
+        }
+    }
+
+    fun simulatorGuidedPrev() {
+        if (simulatorEngine.stepGuidedBackward()) {
+            _simulator.update { it.copy(engineSnapshot = simulatorEngine.snapshot, isAutoPlaying = false) }
+        }
+    }
+
+    fun simulatorToggleAutoPlay() {
+        _simulator.update { it.copy(isAutoPlaying = !it.isAutoPlaying) }
+    }
+
+    fun simulatorCycleSpeed() {
+        _simulator.update { it.copy(animationSpeed = it.animationSpeed.next()) }
+    }
+
+    fun simulatorToggleQaDiagnostics() {
+        _simulator.update {
+            it.copy(
+                showQaDiagnostics = !it.showQaDiagnostics,
+                aiStatusSummary = buildAiDetectorSummary()
+            )
+        }
+    }
+
+    fun simulatorTestInvalidState() {
+        val base = CubeState.SOLVED
+        val flippedEdge = base.withSticker(7, base[19]).withSticker(19, base[7])
+        val snap = simulatorEngine.setCustomState(flippedEdge)
+        _simulator.update { it.copy(engineSnapshot = snap, isAutoPlaying = false) }
+    }
+
+    fun simulatorRunVirtualQa() {
+        if (_simulator.value.isRunningQa) return
+        _simulator.update { it.copy(isRunningQa = true, aiStatusSummary = buildAiDetectorSummary()) }
+        viewModelScope.launch(Dispatchers.Default) {
+            app.sharedCubeBboxDetector.ensureLoaded()
+            app.sharedNeuralDetector.ensureLoaded()
+            val driver = AndroidScanPipelineDriver(
+                neuralDetector = app.sharedNeuralDetector,
+                cubeBboxDetector = app.sharedCubeBboxDetector,
+                runtimeProfile = deviceCaps.currentProfile
+            )
+            val observer = AndroidArMoveFrameObserver(
+                neuralDetector = app.sharedNeuralDetector,
+                cubeBboxDetector = app.sharedCubeBboxDetector,
+                runtimeProfile = deviceCaps.currentProfile
+            )
+            try {
+                val summary = SimulatorApplicationQaHarness.runQaCampaign(
+                    seeds = listOf(8801L, 8802L, 8803L),
+                    driver = driver,
+                    moveObserver = observer,
+                    solveFunc = { cubeState ->
+                        kotlinx.coroutines.runBlocking {
+                            when (val out = solver.solve(cubeState, SolveMode.FAST_PRACTICAL, 300L, 2)) {
+                                is SolveOutcome.Success -> out.moves
+                                else -> null
+                            }
+                        }
+                    }
+                )
+                _simulator.update {
+                    it.copy(
+                        isRunningQa = false,
+                        qaSummary = summary,
+                        aiStatusSummary = buildAiDetectorSummary()
+                    )
+                }
+            } finally {
+                driver.release()
+                observer.release()
+            }
+        }
+    }
+
+    private fun buildAiDetectorSummary(): String {
+        val stage0 = app.sharedCubeBboxDetector.status
+        val stageA = app.sharedNeuralDetector.telemetry()
+        val s0 = if (stage0.isModelLoaded) "Stage-0 BBox: ${stage0.backendLabel}" else "Stage-0 BBox: OpenCV fallback (${stage0.unavailableReason})"
+        val sA = if (stageA.isLoaded) "Stage-A 4-Corner: ${stageA.backendLabel} (${stageA.inputSize}px, ${stageA.totalInferences} runs)" else "Stage-A 4-Corner: OpenCV fallback (${stageA.unavailableReason})"
+        return "$s0\n$sA"
     }
 
     // ---- Scanner Actions ----
@@ -674,8 +872,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun onArTrackedPose(pose: TrackedCubePose) {
         val cur = _arSolving.value
         if ((cur.isPaused && !cur.showOrientationAssistant) || cur.isReplanning || _screen.value != AppScreen.AR_SOLVING) return
+        if (!cur.showOrientationAssistant && verifiedAdvanceJob?.isActive == true) return
 
         val lockedQuad = if (pose.status == TrackingStatus.LOCKED_6DOF) pose.trackedQuadPreviewNorm else null
+        val confidentObservedOri = when {
+            pose.status == TrackingStatus.LOCKED_6DOF && pose.orientationMatchScore >= 8 -> pose.orientation24
+            pose.status == TrackingStatus.LOST_FALLBACK -> null
+            else -> cur.lastObservedOrientation
+        }
 
         // Step-by-step Whole-Cube Orientation Verification while Orientation Assistant is active
         if (cur.showOrientationAssistant) {
@@ -730,14 +934,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 feedback.warningDoubleHaptic(preferences.value.hapticsEnabled)
             }
 
-            _arSolving.update {
-                it.copy(
-                    trackingStatus = pose.status,
-                    trackedQuadPreviewNorm = lockedQuad,
-                    lastOrientationMatchScore = pose.orientationMatchScore,
-                    orientationGuidance = oriSnap
-                )
-            }
+                _arSolving.update {
+                    it.copy(
+                        trackingStatus = pose.status,
+                        trackedQuadPreviewNorm = lockedQuad,
+                        lastOrientationMatchScore = pose.orientationMatchScore,
+                        lastObservedOrientation = confidentObservedOri,
+                        orientationGuidance = oriSnap
+                    )
+                }
             return
         }
 
@@ -791,28 +996,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val openAssistantForDesync = snap.state == VerificationState.DESYNCHRONIZED &&
-            prevState != VerificationState.DESYNCHRONIZED &&
-            !cur.orientationAssistantDismissedManually
-
-        val updatedOri = if (openAssistantForDesync) {
-            orientationMachine.start(
-                canonicalState = cur.currentCanonicalState,
-                current = snap.activeOrientation,
-                target = CubeOrientation.IDENTITY
-            )
-        } else {
-            cur.orientationGuidance
-        }
-
+        // Do not auto-hijack the active solve screen into OrientationAssistant on transient DESYNCHRONIZED
+        // states (which caused an Orientation <-> AR loop whenever the user held an alternate grip or hit glare).
+        // The user can still open the Position guide manually via the HUD chip at any time.
         _arSolving.update {
             it.copy(
                 trackingStatus = pose.status,
                 verification = snap,
                 trackedQuadPreviewNorm = lockedQuad,
                 lastOrientationMatchScore = pose.orientationMatchScore,
-                showOrientationAssistant = it.showOrientationAssistant || openAssistantForDesync,
-                orientationGuidance = updatedOri,
+                lastObservedOrientation = confidentObservedOri,
                 miniCubeExpanded = shouldExpandMini
             )
         }
@@ -826,7 +1019,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun nextStep(fromAutoVerify: Boolean = false) {
-        verifiedAdvanceJob?.cancel()
+        if (fromAutoVerify) {
+            verifiedAdvanceJob = null
+        } else {
+            verifiedAdvanceJob?.cancel()
+            verifiedAdvanceJob = null
+        }
         val cur = _arSolving.value
         val nextIdx = cur.currentStepIndex + 1
         feedback.tickHaptic(preferences.value.hapticsEnabled)
@@ -861,6 +1059,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 currentStepIndex = nextIdx,
                 isPaused = false,
                 verification = nextSnap,
+                lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
                 showOrientationAssistant = false,
@@ -887,6 +1086,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 currentStepIndex = prevIdx,
                 isPaused = false,
                 verification = prevSnap,
+                lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
                 showOrientationAssistant = false
@@ -909,6 +1109,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 currentStepIndex = 0,
                 isPaused = false,
                 verification = snap,
+                lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
                 showOrientationAssistant = false,
@@ -936,14 +1137,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openOrientationAssistant() {
         val cur = _arSolving.value
-        val targetOrient = if (cur.verification.activeOrientation.id != CubeOrientation.IDENTITY.id) {
-            CubeOrientation.IDENTITY
-        } else {
-            cur.verification.activeOrientation
-        }
+        // Always keep Position Guide synced with the active 3D guide grip (never hardcode Green/White).
+        val targetOrient = cur.verification.activeOrientation
+        val initialCurrent = cur.lastObservedOrientation ?: cur.verification.activeOrientation
         val oriSnap = orientationMachine.start(
             canonicalState = cur.currentCanonicalState,
-            current = cur.verification.activeOrientation,
+            current = initialCurrent,
             target = targetOrient
         )
         _arSolving.update {
@@ -956,6 +1155,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         oriSnap.activeStep?.let { step ->
             feedback.speakIfEnabled(step.shortTitle, preferences.value.voiceCoachingEnabled)
+        }
+    }
+
+    fun dismissOrientationAssistant() {
+        _arSolving.update {
+            it.copy(
+                showOrientationAssistant = false,
+                orientationAssistantDismissedManually = true
+            )
         }
     }
 
@@ -1021,6 +1229,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _arSolving.update {
             it.copy(
                 verification = snap,
+                lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
                 trackedQuadPreviewNorm = null,

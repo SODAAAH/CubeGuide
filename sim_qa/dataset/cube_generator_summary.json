@@ -1,0 +1,40 @@
+{
+  "total_valid": 1200,
+  "total_invalid": 200,
+  "valid_by_split": {
+    "test": 761,
+    "train": 220,
+    "val": 219
+  },
+  "valid_by_category": {
+    "solved": 1,
+    "one_move": 18,
+    "inverse_and_repeat": 12,
+    "repeated_order4": 12,
+    "benchmark_superflip": 1,
+    "benchmark_checkerboard": 1,
+    "benchmark_cube_in_cube": 1,
+    "benchmark_anaconda": 1,
+    "benchmark_near_solved_rlb2": 1,
+    "benchmark_near_solved_l2d2": 1,
+    "benchmark_near_solved_d2r2": 1,
+    "whole_cube_orientation": 24,
+    "nonstandard_scheme": 36,
+    "short_2_6": 272,
+    "medium_7_15": 327,
+    "deep_16_28": 491
+  },
+  "invalid_by_defect": {
+    "flipped_edge": 25,
+    "twisted_corner": 25,
+    "odd_edge_swap_parity": 25,
+    "odd_corner_swap_parity": 25,
+    "duplicate_center": 25,
+    "bad_color_count": 25,
+    "duplicate_edge_piece": 25,
+    "wrong_length": 25
+  },
+  "unique_valid_canonical_states": 1191,
+  "all_valid_passed_independent_math_check": true,
+  "all_invalid_rejected_by_independent_math_check": true
+}

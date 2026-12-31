@@ -285,16 +285,16 @@ class UiAuditScreenshotTest {
         // A. HOME SCREEN
         // ============================================================
         showAndCapture("home/home_initial_empty_tip.png", 1100L) {
-            HomeScreen(UserPreferences(lightingTipDismissed = false), emptyList(), {}, {}, {}, {}, {}, {})
+            HomeScreen(UserPreferences(lightingTipDismissed = false), emptyList(), {}, {}, {}, {}, {}, {}, {})
         }
         showAndCapture("home/home_with_history.png", 900L) {
-            HomeScreen(UserPreferences(lightingTipDismissed = true), sampleHistory, {}, {}, {}, {}, {}, {})
+            HomeScreen(UserPreferences(lightingTipDismissed = true), sampleHistory, {}, {}, {}, {}, {}, {}, {})
         }
         showAndCapture("home/home_with_history_and_tip.png", 900L) {
-            HomeScreen(UserPreferences(lightingTipDismissed = false), sampleHistory, {}, {}, {}, {}, {}, {})
+            HomeScreen(UserPreferences(lightingTipDismissed = false), sampleHistory, {}, {}, {}, {}, {}, {}, {})
         }
         showAndCapture("home/home_colorblind_glyphs.png", 900L) {
-            HomeScreen(UserPreferences(lightingTipDismissed = true, colorblindSymbols = true), sampleHistory, {}, {}, {}, {}, {}, {})
+            HomeScreen(UserPreferences(lightingTipDismissed = true, colorblindSymbols = true), sampleHistory, {}, {}, {}, {}, {}, {}, {})
         }
 
         // ============================================================

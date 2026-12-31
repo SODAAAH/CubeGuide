@@ -182,69 +182,71 @@ class CurvedArrowOverlayRenderer(
         // Standard 57mm Rubik's Cube -> half-extent = 0.0285m (28.5 mm)
         occlusionCubeBuf = Cube3DRenderer.buildUnitBoxBuffer(0.0282f)
 
-        // Hollow glowing frame right on the target face surface (leaves stickers clearly visible!)
-        val (fBuf, fCount) = buildHollowFaceHighlightFrame(outerHalf = 0.0300f, innerHalf = 0.0244f)
+        // Sleek hairline glowing frame around the target face (keeps all 9 stickers clearly visible!)
+        val (fBuf, fCount) = buildHollowFaceHighlightFrame(outerHalf = 0.0294f, innerHalf = 0.0273f)
         targetFaceFrameBuf = fBuf
         targetFaceFrameVerts = fCount
 
+        // Cube corner diagonal radius = 0.0285 * sqrt(2) = 0.0403 m.
+        // Keep arrow inner edge >= 0.0403 m so ZERO triangles ever intersect the cube body!
         val segs = if (useEnhanced) 32 else 18
         val (qBuf, qCount) = buildCurvedRibbonArrow(
-            radius = 0.0380f,
-            ribbonHalfWidth = 0.0068f,
-            sweepDeg = 138f,
+            radius = 0.0432f,
+            ribbonHalfWidth = 0.0024f,
+            sweepDeg = 112f,
             doubleHead = false,
             segments = segs
         )
         quarterArrowBuf = qBuf
         quarterArrowVertexCount = qCount
         val (qOutBuf, qOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0380f,
-            ribbonHalfWidth = 0.0068f,
-            sweepDeg = 138f,
+            radius = 0.0432f,
+            ribbonHalfWidth = 0.0024f,
+            sweepDeg = 112f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.0024f
+            outlineExpand = 0.0007f
         )
         quarterOutlineBuf = qOutBuf
         quarterOutlineVertexCount = qOutCount
 
         val (hBuf, hCount) = buildCurvedRibbonArrow(
-            radius = 0.0386f,
-            ribbonHalfWidth = 0.0070f,
-            sweepDeg = 202f,
-            doubleHead = true,
+            radius = 0.0438f,
+            ribbonHalfWidth = 0.0024f,
+            sweepDeg = 186f,
+            doubleHead = false,
             segments = segs
         )
         halfArrowBuf = hBuf
         halfArrowVertexCount = hCount
         val (hOutBuf, hOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0386f,
-            ribbonHalfWidth = 0.0070f,
-            sweepDeg = 202f,
-            doubleHead = true,
+            radius = 0.0438f,
+            ribbonHalfWidth = 0.0024f,
+            sweepDeg = 186f,
+            doubleHead = false,
             segments = segs,
-            outlineExpand = 0.0025f
+            outlineExpand = 0.0007f
         )
         halfOutlineBuf = hOutBuf
         halfOutlineVertexCount = hOutCount
 
         // Distinct wider orbital arrow for Whole-Cube Rotation (centered at cube origin, not a single layer!)
         val (wBuf, wCount) = buildCurvedRibbonArrow(
-            radius = 0.0470f,
-            ribbonHalfWidth = 0.0078f,
-            sweepDeg = 170f,
+            radius = 0.0505f,
+            ribbonHalfWidth = 0.0030f,
+            sweepDeg = 155f,
             doubleHead = false,
             segments = segs
         )
         wholeCubeArrowBuf = wBuf
         wholeCubeArrowVertexCount = wCount
         val (wOutBuf, wOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0470f,
-            ribbonHalfWidth = 0.0078f,
-            sweepDeg = 170f,
+            radius = 0.0505f,
+            ribbonHalfWidth = 0.0030f,
+            sweepDeg = 155f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.0028f
+            outlineExpand = 0.0009f
         )
         wholeCubeOutlineBuf = wOutBuf
         wholeCubeOutlineVertexCount = wOutCount
@@ -320,18 +322,27 @@ class CurvedArrowOverlayRenderer(
         } else if (move != null) {
             val core = if (isCorrectionMove) ArrowContrastMetrics.WARNING_AMBER else ArrowContrastMetrics.ELECTRIC_CYAN_CORE
             val cr = core[0]; val cg = core[1]; val cb = core[2]
+            val isHiddenBack = move.face == Face.B
 
-            // PASS 2: High-contrast hollow highlight frame on the exact physical target face
-            buildTargetFaceSurfaceTransform(move.face, 0.0290f, faceTransform)
-            Matrix.multiplyMM(finalModelView, 0, mv, 0, faceTransform, 0)
-            Matrix.multiplyMM(mvpMatrix, 0, proj, 0, finalModelView, 0)
-            GLES20.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
-            GLES20.glUniform3f(uArrowColorLoc, cr, cg, cb)
-            if (uArrowIsOutlineLoc >= 0) GLES20.glUniform1i(uArrowIsOutlineLoc, 2)
-            drawArrowBuffer(targetFaceFrameBuf!!, targetFaceFrameVerts)
+            // PASS 2: High-contrast hollow highlight frame on visible faces only.
+            // Skip rear-face wireframe on hidden Back (B) turns so its top bar doesn't float above U.
+            if (!isHiddenBack) {
+                buildTargetFaceSurfaceTransform(move.face, 0.0290f, faceTransform)
+                Matrix.multiplyMM(finalModelView, 0, mv, 0, faceTransform, 0)
+                Matrix.multiplyMM(mvpMatrix, 0, proj, 0, finalModelView, 0)
+                GLES20.glUniformMatrix4fv(uArrowMvpLoc, 1, false, mvpMatrix, 0)
+                GLES20.glUniform3f(uArrowColorLoc, cr, cg, cb)
+                if (uArrowIsOutlineLoc >= 0) GLES20.glUniform1i(uArrowIsOutlineLoc, 2)
+                drawArrowBuffer(targetFaceFrameBuf!!, targetFaceFrameVerts)
+            }
 
-            // PASS 3: Bold volumetric 3D curved arrow orbiting around the target outer layer
-            buildLayerArrowTransform(move, layerOffset = 0.0205f, out = layerTransform)
+            // PASS 3: Sleek volumetric 3D curved arrow orbiting clearly outside the target outer layer.
+            // Soften opacity on hidden Back (B) turns so it visually reads as behind the cube.
+            if (isHiddenBack && uArrowOpacityLoc >= 0) {
+                GLES20.glUniform1f(uArrowOpacityLoc, currentOpacity * 0.58f)
+            }
+            val offset = if (move.face == Face.F || move.face == Face.B) 0.0305f else 0.0205f
+            buildLayerArrowTransform(move, layerOffset = offset, out = layerTransform)
             val buf = if (move.isHalfTurn) halfArrowBuf!! else quarterArrowBuf!!
             val count = if (move.isHalfTurn) halfArrowVertexCount else quarterArrowVertexCount
             val outBuf = if (move.isHalfTurn) halfOutlineBuf!! else quarterOutlineBuf!!
@@ -664,11 +675,12 @@ class CurvedArrowOverlayRenderer(
             }
 
             if (doubleHead) {
-                val head1Tip = bodyEndDeg + sweepDeg * 0.16f
-                addVolumetricHead(bodyEndDeg - 4f, head1Tip, 0.68f, 0.84f, ribbonHalfWidth * 2.10f, ribbonHalfWidth * 1.30f)
-                addVolumetricHead(head1Tip - 1f, finalTipDeg, 0.84f, 1.00f, ribbonHalfWidth * 2.25f, ribbonHalfWidth * 1.40f)
+                val head1End = bodyEndDeg + sweepDeg * 0.12f
+                val head2Base = head1End + 6f
+                addVolumetricHead(bodyEndDeg, head1End, 0.68f, 0.80f, ribbonHalfWidth * 1.90f, ribbonHalfWidth * 1.12f)
+                addVolumetricHead(head2Base, finalTipDeg, 0.86f, 1.00f, ribbonHalfWidth * 1.95f, ribbonHalfWidth * 1.15f)
             } else {
-                addVolumetricHead(bodyEndDeg - 5f, finalTipDeg, 0.80f, 1.0f, ribbonHalfWidth * 2.35f, ribbonHalfWidth * 1.45f)
+                addVolumetricHead(bodyEndDeg, finalTipDeg, 0.80f, 1.0f, ribbonHalfWidth * 1.95f, ribbonHalfWidth * 1.15f)
             }
 
             val arr = verts.toFloatArray()

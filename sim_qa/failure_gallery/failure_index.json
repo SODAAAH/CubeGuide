@@ -1,0 +1,1038 @@
+{
+  "counts_by_stage_and_category": {
+    "onnx": {
+      "MISSED_CUBE_DETECTION": 92,
+      "LOW_IOU_DETECTION": 32,
+      "HARD_NEGATIVE_FALSE_POSITIVE": 56
+    },
+    "vision": {
+      "DETECTION_FAILURE_ONNX_AND_CV": 84,
+      "CV_QUAD_EXTRACTION_FAILURE": 1027,
+      "CORNER_LOCALIZATION_FAILURE": 20,
+      "STICKER_CLASSIFICATION_FAILURE": 43,
+      "HARD_NEGATIVE_AUTO_CAPTURE_FP": 6
+    },
+    "e2e": {
+      "FACE_CAPTURE_INCOMPLETE": 388,
+      "DETECTION_FAILURE": 75
+    }
+  },
+  "contact_sheets": [
+    "sim_qa\\failure_gallery\\sheet_e2e__DETECTION_FAILURE.png",
+    "sim_qa\\failure_gallery\\sheet_e2e__FACE_CAPTURE_INCOMPLETE.png",
+    "sim_qa\\failure_gallery\\sheet_onnx__HARD_NEGATIVE_FALSE_POSITIVE.png",
+    "sim_qa\\failure_gallery\\sheet_onnx__LOW_IOU_DETECTION.png",
+    "sim_qa\\failure_gallery\\sheet_onnx__MISSED_CUBE_DETECTION.png",
+    "sim_qa\\failure_gallery\\sheet_vision__CORNER_LOCALIZATION_FAILURE.png",
+    "sim_qa\\failure_gallery\\sheet_vision__CV_QUAD_EXTRACTION_FAILURE.png",
+    "sim_qa\\failure_gallery\\sheet_vision__DETECTION_FAILURE_ONNX_AND_CV.png",
+    "sim_qa\\failure_gallery\\sheet_vision__HARD_NEGATIVE_AUTO_CAPTURE_FP.png",
+    "sim_qa\\failure_gallery\\sheet_vision__STICKER_CLASSIFICATION_FAILURE.png"
+  ],
+  "sample_overlays": [
+    {
+      "stage_category": "e2e__DETECTION_FAILURE",
+      "id": "sess_0008",
+      "seed": 700827,
+      "scenario": "stickered",
+      "error_category": "DETECTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__DETECTION_FAILURE_00_sess_0008.png",
+      "details": {
+        "session_id": "sess_0008",
+        "error_category": "DETECTION_FAILURE",
+        "captured_faces": 3,
+        "onnx_misses": 1,
+        "finish": "stickered",
+        "seed": 700827
+      }
+    },
+    {
+      "stage_category": "e2e__DETECTION_FAILURE",
+      "id": "sess_0011",
+      "seed": 701130,
+      "scenario": "stickered",
+      "error_category": "DETECTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__DETECTION_FAILURE_01_sess_0011.png",
+      "details": {
+        "session_id": "sess_0011",
+        "error_category": "DETECTION_FAILURE",
+        "captured_faces": 2,
+        "onnx_misses": 1,
+        "finish": "stickered",
+        "seed": 701130
+      }
+    },
+    {
+      "stage_category": "e2e__DETECTION_FAILURE",
+      "id": "sess_0019",
+      "seed": 701938,
+      "scenario": "stickered",
+      "error_category": "DETECTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__DETECTION_FAILURE_02_sess_0019.png",
+      "details": {
+        "session_id": "sess_0019",
+        "error_category": "DETECTION_FAILURE",
+        "captured_faces": 0,
+        "onnx_misses": 1,
+        "finish": "stickered",
+        "seed": 701938
+      }
+    },
+    {
+      "stage_category": "e2e__DETECTION_FAILURE",
+      "id": "sess_0020",
+      "seed": 702039,
+      "scenario": "stickered",
+      "error_category": "DETECTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__DETECTION_FAILURE_03_sess_0020.png",
+      "details": {
+        "session_id": "sess_0020",
+        "error_category": "DETECTION_FAILURE",
+        "captured_faces": 2,
+        "onnx_misses": 1,
+        "finish": "stickered",
+        "seed": 702039
+      }
+    },
+    {
+      "stage_category": "e2e__FACE_CAPTURE_INCOMPLETE",
+      "id": "sess_0000",
+      "seed": 700019,
+      "scenario": "stickerless",
+      "error_category": "FACE_CAPTURE_INCOMPLETE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__FACE_CAPTURE_INCOMPLETE_00_sess_0000.png",
+      "details": {
+        "session_id": "sess_0000",
+        "error_category": "FACE_CAPTURE_INCOMPLETE",
+        "captured_faces": 4,
+        "onnx_misses": 0,
+        "finish": "stickerless",
+        "seed": 700019
+      }
+    },
+    {
+      "stage_category": "e2e__FACE_CAPTURE_INCOMPLETE",
+      "id": "sess_0001",
+      "seed": 700120,
+      "scenario": "stickered",
+      "error_category": "FACE_CAPTURE_INCOMPLETE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__FACE_CAPTURE_INCOMPLETE_01_sess_0001.png",
+      "details": {
+        "session_id": "sess_0001",
+        "error_category": "FACE_CAPTURE_INCOMPLETE",
+        "captured_faces": 2,
+        "onnx_misses": 0,
+        "finish": "stickered",
+        "seed": 700120
+      }
+    },
+    {
+      "stage_category": "e2e__FACE_CAPTURE_INCOMPLETE",
+      "id": "sess_0002",
+      "seed": 700221,
+      "scenario": "stickered",
+      "error_category": "FACE_CAPTURE_INCOMPLETE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__FACE_CAPTURE_INCOMPLETE_02_sess_0002.png",
+      "details": {
+        "session_id": "sess_0002",
+        "error_category": "FACE_CAPTURE_INCOMPLETE",
+        "captured_faces": 5,
+        "onnx_misses": 0,
+        "finish": "stickered",
+        "seed": 700221
+      }
+    },
+    {
+      "stage_category": "e2e__FACE_CAPTURE_INCOMPLETE",
+      "id": "sess_0003",
+      "seed": 700322,
+      "scenario": "stickerless",
+      "error_category": "FACE_CAPTURE_INCOMPLETE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\e2e__FACE_CAPTURE_INCOMPLETE_03_sess_0003.png",
+      "details": {
+        "session_id": "sess_0003",
+        "error_category": "FACE_CAPTURE_INCOMPLETE",
+        "captured_faces": 2,
+        "onnx_misses": 0,
+        "finish": "stickerless",
+        "seed": 700322
+      }
+    },
+    {
+      "stage_category": "onnx__HARD_NEGATIVE_FALSE_POSITIVE",
+      "id": "hardneg_0005",
+      "seed": 600088,
+      "scenario": "geometric_toys",
+      "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__HARD_NEGATIVE_FALSE_POSITIVE_00_hardneg_0005.png",
+      "details": {
+        "id": "hardneg_0005",
+        "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+        "scenario": "geometric_toys",
+        "score": 0.8074,
+        "pred_box_px": [
+          -82.56,
+          157.65,
+          310.87,
+          536.91
+        ],
+        "gt_box_px": null,
+        "seed": 600088
+      }
+    },
+    {
+      "stage_category": "onnx__HARD_NEGATIVE_FALSE_POSITIVE",
+      "id": "hardneg_0041",
+      "seed": 600700,
+      "scenario": "colored_squares",
+      "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__HARD_NEGATIVE_FALSE_POSITIVE_01_hardneg_0041.png",
+      "details": {
+        "id": "hardneg_0041",
+        "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+        "scenario": "colored_squares",
+        "score": 0.7261,
+        "pred_box_px": [
+          149.25,
+          84.46,
+          309.1,
+          231.84
+        ],
+        "gt_box_px": null,
+        "seed": 600700
+      }
+    },
+    {
+      "stage_category": "onnx__HARD_NEGATIVE_FALSE_POSITIVE",
+      "id": "hardneg_0048",
+      "seed": 600819,
+      "scenario": "checkerboard",
+      "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__HARD_NEGATIVE_FALSE_POSITIVE_02_hardneg_0048.png",
+      "details": {
+        "id": "hardneg_0048",
+        "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+        "scenario": "checkerboard",
+        "score": 0.6769,
+        "pred_box_px": [
+          19.52,
+          112.68,
+          155.32,
+          240.52
+        ],
+        "gt_box_px": null,
+        "seed": 600819
+      }
+    },
+    {
+      "stage_category": "onnx__HARD_NEGATIVE_FALSE_POSITIVE",
+      "id": "hardneg_0049",
+      "seed": 600836,
+      "scenario": "colored_squares",
+      "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__HARD_NEGATIVE_FALSE_POSITIVE_03_hardneg_0049.png",
+      "details": {
+        "id": "hardneg_0049",
+        "error_category": "HARD_NEGATIVE_FALSE_POSITIVE",
+        "scenario": "colored_squares",
+        "score": 0.9316,
+        "pred_box_px": [
+          89.29,
+          410.89,
+          198.31,
+          521.21
+        ],
+        "gt_box_px": null,
+        "seed": 600836
+      }
+    },
+    {
+      "stage_category": "onnx__LOW_IOU_DETECTION",
+      "id": "sim_0709",
+      "seed": 321986,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "LOW_IOU_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__LOW_IOU_DETECTION_00_sim_0709.png",
+      "details": {
+        "id": "sim_0709",
+        "error_category": "LOW_IOU_DETECTION",
+        "scenario": "occluded_cropped_blur",
+        "score": 0.8404,
+        "iou": 0.4305,
+        "pred_box_px": [
+          -122.23,
+          116.71,
+          100.15,
+          334.04
+        ],
+        "gt_box_px": [
+          0.0,
+          110.0,
+          104.0,
+          331.0
+        ],
+        "seed": 321986,
+        "camera": {
+          "fx": 594.06,
+          "fy": 594.06,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            -0.06876,
+            -0.02526,
+            0.17987
+          ],
+          "R_cube": [
+            [
+              0.8668,
+              -0.27085,
+              -0.41869
+            ],
+            [
+              0.2562,
+              0.96223,
+              -0.09207
+            ],
+            [
+              0.42782,
+              -0.02746,
+              0.90345
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__LOW_IOU_DETECTION",
+      "id": "sim_0739",
+      "seed": 322916,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "LOW_IOU_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__LOW_IOU_DETECTION_01_sim_0739.png",
+      "details": {
+        "id": "sim_0739",
+        "error_category": "LOW_IOU_DETECTION",
+        "scenario": "occluded_cropped_blur",
+        "score": 0.6698,
+        "iou": 0.1693,
+        "pred_box_px": [
+          -52.98,
+          62.64,
+          249.78,
+          320.45
+        ],
+        "gt_box_px": [
+          0.0,
+          115.0,
+          73.0,
+          296.0
+        ],
+        "seed": 322916,
+        "camera": {
+          "fx": 570.35,
+          "fy": 570.35,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            -0.07928,
+            -0.03763,
+            0.2151
+          ],
+          "R_cube": [
+            [
+              0.98835,
+              -0.14475,
+              -0.04703
+            ],
+            [
+              0.13645,
+              0.97962,
+              -0.14739
+            ],
+            [
+              0.0674,
+              0.13925,
+              0.98796
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__LOW_IOU_DETECTION",
+      "id": "sim_0799",
+      "seed": 324776,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "LOW_IOU_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__LOW_IOU_DETECTION_02_sim_0799.png",
+      "details": {
+        "id": "sim_0799",
+        "error_category": "LOW_IOU_DETECTION",
+        "scenario": "occluded_cropped_blur",
+        "score": 0.909,
+        "iou": 0.227,
+        "pred_box_px": [
+          -186.77,
+          48.96,
+          72.67,
+          298.33
+        ],
+        "gt_box_px": [
+          0.0,
+          71.0,
+          72.0,
+          275.0
+        ],
+        "seed": 324776,
+        "camera": {
+          "fx": 547.17,
+          "fy": 547.17,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            -0.08254,
+            -0.05302,
+            0.21474
+          ],
+          "R_cube": [
+            [
+              0.98067,
+              0.06804,
+              -0.18346
+            ],
+            [
+              -0.03487,
+              0.98335,
+              0.17833
+            ],
+            [
+              0.19254,
+              -0.16849,
+              0.96672
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__LOW_IOU_DETECTION",
+      "id": "sim_0829",
+      "seed": 325706,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "LOW_IOU_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__LOW_IOU_DETECTION_03_sim_0829.png",
+      "details": {
+        "id": "sim_0829",
+        "error_category": "LOW_IOU_DETECTION",
+        "scenario": "occluded_cropped_blur",
+        "score": 0.9719,
+        "iou": 0.3727,
+        "pred_box_px": [
+          263.55,
+          194.33,
+          486.48,
+          420.46
+        ],
+        "gt_box_px": [
+          262.0,
+          212.0,
+          359.0,
+          410.0
+        ],
+        "seed": 325706,
+        "camera": {
+          "fx": 532.91,
+          "fy": 532.91,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            0.07832,
+            -0.00077,
+            0.21615
+          ],
+          "R_cube": [
+            [
+              0.86237,
+              0.48647,
+              0.14023
+            ],
+            [
+              -0.50615,
+              0.8346,
+              0.21738
+            ],
+            [
+              -0.01128,
+              -0.25844,
+              0.96596
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__MISSED_CUBE_DETECTION",
+      "id": "sim_0700",
+      "seed": 321707,
+      "scenario": "clean_stickered_black",
+      "error_category": "MISSED_CUBE_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__MISSED_CUBE_DETECTION_00_sim_0700.png",
+      "details": {
+        "id": "sim_0700",
+        "error_category": "MISSED_CUBE_DETECTION",
+        "scenario": "clean_stickered_black",
+        "score": 0.1292,
+        "iou": 0.0,
+        "pred_box_px": null,
+        "gt_box_px": [
+          142.0,
+          113.0,
+          424.0,
+          402.0
+        ],
+        "seed": 321707,
+        "camera": {
+          "fx": 592.39,
+          "fy": 592.39,
+          "cx": 320.0,
+          "cy": 240.0,
+          "t_cam_m": [
+            -0.01284,
+            0.00206,
+            0.18357
+          ],
+          "R_cube": [
+            [
+              0.90631,
+              0.41277,
+              0.09066
+            ],
+            [
+              -0.36325,
+              0.87051,
+              -0.33206
+            ],
+            [
+              -0.21599,
+              0.26802,
+              0.93889
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__MISSED_CUBE_DETECTION",
+      "id": "sim_0713",
+      "seed": 322110,
+      "scenario": "nonstandard_color_scheme",
+      "error_category": "MISSED_CUBE_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__MISSED_CUBE_DETECTION_01_sim_0713.png",
+      "details": {
+        "id": "sim_0713",
+        "error_category": "MISSED_CUBE_DETECTION",
+        "scenario": "nonstandard_color_scheme",
+        "score": 0.3769,
+        "iou": 0.0,
+        "pred_box_px": null,
+        "gt_box_px": [
+          70.0,
+          190.0,
+          284.0,
+          418.0
+        ],
+        "seed": 322110,
+        "camera": {
+          "fx": 626.99,
+          "fy": 626.99,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            0.0016,
+            -0.00905,
+            0.25391
+          ],
+          "R_cube": [
+            [
+              0.8578,
+              0.47609,
+              -0.19369
+            ],
+            [
+              -0.5139,
+              0.78771,
+              -0.33974
+            ],
+            [
+              -0.00918,
+              0.39097,
+              0.92036
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__MISSED_CUBE_DETECTION",
+      "id": "sim_0720",
+      "seed": 322327,
+      "scenario": "clean_stickered_black",
+      "error_category": "MISSED_CUBE_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__MISSED_CUBE_DETECTION_02_sim_0720.png",
+      "details": {
+        "id": "sim_0720",
+        "error_category": "MISSED_CUBE_DETECTION",
+        "scenario": "clean_stickered_black",
+        "score": 0.2211,
+        "iou": 0.0,
+        "pred_box_px": null,
+        "gt_box_px": [
+          43.0,
+          72.0,
+          276.0,
+          317.0
+        ],
+        "seed": 322327,
+        "camera": {
+          "fx": 596.99,
+          "fy": 596.99,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            -0.00457,
+            -0.03666,
+            0.19816
+          ],
+          "R_cube": [
+            [
+              0.98258,
+              0.18162,
+              -0.03941
+            ],
+            [
+              -0.17732,
+              0.97967,
+              0.09379
+            ],
+            [
+              0.05564,
+              -0.08516,
+              0.99481
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "onnx__MISSED_CUBE_DETECTION",
+      "id": "sim_0769",
+      "seed": 323846,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "MISSED_CUBE_DETECTION",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\onnx__MISSED_CUBE_DETECTION_03_sim_0769.png",
+      "details": {
+        "id": "sim_0769",
+        "error_category": "MISSED_CUBE_DETECTION",
+        "scenario": "occluded_cropped_blur",
+        "score": 0.121,
+        "iou": 0.0,
+        "pred_box_px": null,
+        "gt_box_px": [
+          0.0,
+          339.0,
+          71.0,
+          528.0
+        ],
+        "seed": 323846,
+        "camera": {
+          "fx": 525.62,
+          "fy": 525.62,
+          "cx": 180.0,
+          "cy": 320.0,
+          "t_cam_m": [
+            -0.07974,
+            0.0365,
+            0.19662
+          ],
+          "R_cube": [
+            [
+              0.91874,
+              0.2499,
+              0.30572
+            ],
+            [
+              -0.30772,
+              0.93831,
+              0.15773
+            ],
+            [
+              -0.24744,
+              -0.23899,
+              0.93896
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "stage_category": "vision__CORNER_LOCALIZATION_FAILURE",
+      "id": "sim_0720",
+      "seed": 322327,
+      "scenario": "clean_stickered_black",
+      "error_category": "CORNER_LOCALIZATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CORNER_LOCALIZATION_FAILURE_00_sim_0720.png",
+      "details": {
+        "id": "sim_0720",
+        "stage": "phase4_vision",
+        "error_category": "CORNER_LOCALIZATION_FAILURE",
+        "scenario": "clean_stickered_black",
+        "corner_err_px": 14.43,
+        "sticker_matches": 9,
+        "onnx_score": 0.0,
+        "seed": 322327
+      }
+    },
+    {
+      "stage_category": "vision__CORNER_LOCALIZATION_FAILURE",
+      "id": "sim_0728",
+      "seed": 322575,
+      "scenario": "distant_small_cube",
+      "error_category": "CORNER_LOCALIZATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CORNER_LOCALIZATION_FAILURE_01_sim_0728.png",
+      "details": {
+        "id": "sim_0728",
+        "stage": "phase4_vision",
+        "error_category": "CORNER_LOCALIZATION_FAILURE",
+        "scenario": "distant_small_cube",
+        "corner_err_px": 16.76,
+        "sticker_matches": 6,
+        "onnx_score": 0.9801,
+        "seed": 322575
+      }
+    },
+    {
+      "stage_category": "vision__CORNER_LOCALIZATION_FAILURE",
+      "id": "sim_0811",
+      "seed": 325148,
+      "scenario": "stickerless_speedcube",
+      "error_category": "CORNER_LOCALIZATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CORNER_LOCALIZATION_FAILURE_02_sim_0811.png",
+      "details": {
+        "id": "sim_0811",
+        "stage": "phase4_vision",
+        "error_category": "CORNER_LOCALIZATION_FAILURE",
+        "scenario": "stickerless_speedcube",
+        "corner_err_px": 16.64,
+        "sticker_matches": 9,
+        "onnx_score": 0.9991,
+        "seed": 325148
+      }
+    },
+    {
+      "stage_category": "vision__CORNER_LOCALIZATION_FAILURE",
+      "id": "sim_0833",
+      "seed": 325830,
+      "scenario": "nonstandard_color_scheme",
+      "error_category": "CORNER_LOCALIZATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CORNER_LOCALIZATION_FAILURE_03_sim_0833.png",
+      "details": {
+        "id": "sim_0833",
+        "stage": "phase4_vision",
+        "error_category": "CORNER_LOCALIZATION_FAILURE",
+        "scenario": "nonstandard_color_scheme",
+        "corner_err_px": 14.43,
+        "sticker_matches": 9,
+        "onnx_score": 0.9999,
+        "seed": 325830
+      }
+    },
+    {
+      "stage_category": "vision__CV_QUAD_EXTRACTION_FAILURE",
+      "id": "sim_0702",
+      "seed": 321769,
+      "scenario": "white_and_custom_body",
+      "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CV_QUAD_EXTRACTION_FAILURE_00_sim_0702.png",
+      "details": {
+        "id": "sim_0702",
+        "stage": "phase4_vision",
+        "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+        "scenario": "white_and_custom_body",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.9979,
+        "seed": 321769
+      }
+    },
+    {
+      "stage_category": "vision__CV_QUAD_EXTRACTION_FAILURE",
+      "id": "sim_0703",
+      "seed": 321800,
+      "scenario": "nonstandard_color_scheme",
+      "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CV_QUAD_EXTRACTION_FAILURE_01_sim_0703.png",
+      "details": {
+        "id": "sim_0703",
+        "stage": "phase4_vision",
+        "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+        "scenario": "nonstandard_color_scheme",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.9989,
+        "seed": 321800
+      }
+    },
+    {
+      "stage_category": "vision__CV_QUAD_EXTRACTION_FAILURE",
+      "id": "sim_0706",
+      "seed": 321893,
+      "scenario": "desk_and_floor_clutter",
+      "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CV_QUAD_EXTRACTION_FAILURE_02_sim_0706.png",
+      "details": {
+        "id": "sim_0706",
+        "stage": "phase4_vision",
+        "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+        "scenario": "desk_and_floor_clutter",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.9999,
+        "seed": 321893
+      }
+    },
+    {
+      "stage_category": "vision__CV_QUAD_EXTRACTION_FAILURE",
+      "id": "sim_0707",
+      "seed": 321924,
+      "scenario": "steep_perspective_multiface",
+      "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__CV_QUAD_EXTRACTION_FAILURE_03_sim_0707.png",
+      "details": {
+        "id": "sim_0707",
+        "stage": "phase4_vision",
+        "error_category": "CV_QUAD_EXTRACTION_FAILURE",
+        "scenario": "steep_perspective_multiface",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 1.0,
+        "seed": 321924
+      }
+    },
+    {
+      "stage_category": "vision__DETECTION_FAILURE_ONNX_AND_CV",
+      "id": "sim_0700",
+      "seed": 321707,
+      "scenario": "clean_stickered_black",
+      "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__DETECTION_FAILURE_ONNX_AND_CV_00_sim_0700.png",
+      "details": {
+        "id": "sim_0700",
+        "stage": "phase4_vision",
+        "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+        "scenario": "clean_stickered_black",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 321707
+      }
+    },
+    {
+      "stage_category": "vision__DETECTION_FAILURE_ONNX_AND_CV",
+      "id": "sim_0713",
+      "seed": 322110,
+      "scenario": "nonstandard_color_scheme",
+      "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__DETECTION_FAILURE_ONNX_AND_CV_01_sim_0713.png",
+      "details": {
+        "id": "sim_0713",
+        "stage": "phase4_vision",
+        "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+        "scenario": "nonstandard_color_scheme",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 322110
+      }
+    },
+    {
+      "stage_category": "vision__DETECTION_FAILURE_ONNX_AND_CV",
+      "id": "sim_0769",
+      "seed": 323846,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__DETECTION_FAILURE_ONNX_AND_CV_02_sim_0769.png",
+      "details": {
+        "id": "sim_0769",
+        "stage": "phase4_vision",
+        "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+        "scenario": "occluded_cropped_blur",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 323846
+      }
+    },
+    {
+      "stage_category": "vision__DETECTION_FAILURE_ONNX_AND_CV",
+      "id": "sim_0778",
+      "seed": 324125,
+      "scenario": "distant_small_cube",
+      "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__DETECTION_FAILURE_ONNX_AND_CV_03_sim_0778.png",
+      "details": {
+        "id": "sim_0778",
+        "stage": "phase4_vision",
+        "error_category": "DETECTION_FAILURE_ONNX_AND_CV",
+        "scenario": "distant_small_cube",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 324125
+      }
+    },
+    {
+      "stage_category": "vision__HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "id": "hardneg_0035",
+      "seed": 600598,
+      "scenario": "laptop_keyboard",
+      "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__HARD_NEGATIVE_AUTO_CAPTURE_FP_00_hardneg_0035.png",
+      "details": {
+        "id": "hardneg_0035",
+        "stage": "phase4_hard_negative",
+        "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+        "scenario": "laptop_keyboard",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 600598
+      }
+    },
+    {
+      "stage_category": "vision__HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "id": "hardneg_0139",
+      "seed": 602366,
+      "scenario": "laptop_keyboard",
+      "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__HARD_NEGATIVE_AUTO_CAPTURE_FP_01_hardneg_0139.png",
+      "details": {
+        "id": "hardneg_0139",
+        "stage": "phase4_hard_negative",
+        "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+        "scenario": "laptop_keyboard",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 602366
+      }
+    },
+    {
+      "stage_category": "vision__HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "id": "hardneg_0307",
+      "seed": 605222,
+      "scenario": "laptop_keyboard",
+      "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__HARD_NEGATIVE_AUTO_CAPTURE_FP_02_hardneg_0307.png",
+      "details": {
+        "id": "hardneg_0307",
+        "stage": "phase4_hard_negative",
+        "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+        "scenario": "laptop_keyboard",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 605222
+      }
+    },
+    {
+      "stage_category": "vision__HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "id": "hardneg_0339",
+      "seed": 605766,
+      "scenario": "laptop_keyboard",
+      "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__HARD_NEGATIVE_AUTO_CAPTURE_FP_03_hardneg_0339.png",
+      "details": {
+        "id": "hardneg_0339",
+        "stage": "phase4_hard_negative",
+        "error_category": "HARD_NEGATIVE_AUTO_CAPTURE_FP",
+        "scenario": "laptop_keyboard",
+        "corner_err_px": -1,
+        "sticker_matches": 0,
+        "onnx_score": 0.0,
+        "seed": 605766
+      }
+    },
+    {
+      "stage_category": "vision__STICKER_CLASSIFICATION_FAILURE",
+      "id": "sim_0734",
+      "seed": 322761,
+      "scenario": "bright_glare",
+      "error_category": "STICKER_CLASSIFICATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__STICKER_CLASSIFICATION_FAILURE_00_sim_0734.png",
+      "details": {
+        "id": "sim_0734",
+        "stage": "phase4_vision",
+        "error_category": "STICKER_CLASSIFICATION_FAILURE",
+        "scenario": "bright_glare",
+        "corner_err_px": 12.14,
+        "sticker_matches": 9,
+        "onnx_score": 0.9999,
+        "seed": 322761
+      }
+    },
+    {
+      "stage_category": "vision__STICKER_CLASSIFICATION_FAILURE",
+      "id": "sim_0840",
+      "seed": 326047,
+      "scenario": "clean_stickered_black",
+      "error_category": "STICKER_CLASSIFICATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__STICKER_CLASSIFICATION_FAILURE_01_sim_0840.png",
+      "details": {
+        "id": "sim_0840",
+        "stage": "phase4_vision",
+        "error_category": "STICKER_CLASSIFICATION_FAILURE",
+        "scenario": "clean_stickered_black",
+        "corner_err_px": 6.53,
+        "sticker_matches": 8,
+        "onnx_score": 0.9479,
+        "seed": 326047
+      }
+    },
+    {
+      "stage_category": "vision__STICKER_CLASSIFICATION_FAILURE",
+      "id": "sim_0869",
+      "seed": 326946,
+      "scenario": "occluded_cropped_blur",
+      "error_category": "STICKER_CLASSIFICATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__STICKER_CLASSIFICATION_FAILURE_02_sim_0869.png",
+      "details": {
+        "id": "sim_0869",
+        "stage": "phase4_vision",
+        "error_category": "STICKER_CLASSIFICATION_FAILURE",
+        "scenario": "occluded_cropped_blur",
+        "corner_err_px": 13.37,
+        "sticker_matches": 9,
+        "onnx_score": 0.9994,
+        "seed": 326946
+      }
+    },
+    {
+      "stage_category": "vision__STICKER_CLASSIFICATION_FAILURE",
+      "id": "sim_0895",
+      "seed": 327752,
+      "scenario": "dark_low_light",
+      "error_category": "STICKER_CLASSIFICATION_FAILURE",
+      "overlay_rel_path": "sim_qa\\failure_gallery\\overlays\\vision__STICKER_CLASSIFICATION_FAILURE_03_sim_0895.png",
+      "details": {
+        "id": "sim_0895",
+        "stage": "phase4_vision",
+        "error_category": "STICKER_CLASSIFICATION_FAILURE",
+        "scenario": "dark_low_light",
+        "corner_err_px": 3.93,
+        "sticker_matches": 7,
+        "onnx_score": 0.9923,
+        "seed": 327752
+      }
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "renderer_backend": "Pure Python 3D Pinhole + PBR-Shaded NumPy/SciPy/Pillow (Blender not installed locally)",
+  "standalone_cube_images": 2000,
+  "standalone_by_split": {
+    "train": 350,
+    "val": 350,
+    "test": 1300
+  },
+  "standalone_by_scenario": {
+    "clean_stickered_black": 200,
+    "stickerless_speedcube": 200,
+    "white_and_custom_body": 200,
+    "nonstandard_color_scheme": 200,
+    "bright_glare": 200,
+    "dark_low_light": 200,
+    "desk_and_floor_clutter": 200,
+    "steep_perspective_multiface": 200,
+    "distant_small_cube": 200,
+    "occluded_cropped_blur": 200
+  },
+  "hard_negative_images": 500,
+  "hard_negative_by_scenario": {
+    "checkerboard": 63,
+    "colored_squares": 63,
+    "books_desk": 63,
+    "laptop_keyboard": 63,
+    "circular_objects": 62,
+    "geometric_toys": 62,
+    "mondrian_grid": 62,
+    "empty_room": 62
+  },
+  "e2e_6face_sessions": 500,
+  "e2e_6face_total_views": 3000,
+  "tracking_sequences": 8,
+  "tracking_sequence_total_frames": 320,
+  "total_rendered_images": 5820,
+  "split_leakage_verified_zero": true
+}

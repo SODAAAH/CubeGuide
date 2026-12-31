@@ -143,7 +143,8 @@ fun ArSolvingScreen(
     onOrientationDemoComplete: () -> Unit = {},
     onCycleAnimationSpeed: () -> Unit = {},
     onToggleDemoPaused: () -> Unit = {},
-    onToggleDemoExpanded: () -> Unit = {}
+    onToggleDemoExpanded: () -> Unit = {},
+    onDismissOrientationAssistant: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -154,8 +155,13 @@ fun ArSolvingScreen(
     val sharedNeural = remember(context) {
         (context.applicationContext as? com.cubeguide.app.CubeGuideApplication)?.sharedNeuralDetector
     }
+    val sharedCubeBbox = remember(context) {
+        (context.applicationContext as? com.cubeguide.app.CubeGuideApplication)?.sharedCubeBboxDetector
+    }
     val arOverlayRenderer = remember { CurvedArrowOverlayRenderer(runtimeProfile.graphicsPath) }
-    val tracker = remember(sharedNeural) { ArCubeTracker(neuralDetector = sharedNeural) }
+    val tracker = remember(sharedNeural, sharedCubeBbox) {
+        ArCubeTracker(neuralDetector = sharedNeural, cubeBboxDetector = sharedCubeBbox)
+    }
     val cvExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundImageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
     var isDisposed by remember { mutableStateOf(false) }
@@ -430,13 +436,19 @@ fun ArSolvingScreen(
 
             // =========================================================================
             // LAYER 2B: Transparent OpenGL ES AR Target-Face Highlight + 3D Arrow
-            // Mounted ONLY when device capability tier enables live AR overlay (saves an
-            // entire translucent EGL surface + depth buffer on low-RAM / LEGACY devices!)
+            // Never draw an occluded rear arrow on hidden Back moves or a wrong-layer
+            // arrow when the user is holding a different orientation!
             // =========================================================================
+            val showCameraFaceArrow = UnifiedMoveInstruction.shouldShowCameraFaceArrow(
+                isTrackingLocked = isTrackingLocked,
+                isHiddenBackFace = activeInstruction.isHiddenBackFace,
+                activeOrientation = state.verification.activeOrientation,
+                observedOrientation = state.lastObservedOrientation
+            )
             if (runtimeProfile.enableLiveArOverlay) {
                 ArArrowOverlayView(
                     renderer = arOverlayRenderer,
-                    currentViewMove = if (state.showOrientationAssistant) null else activeInstruction.viewMove,
+                    currentViewMove = if (state.showOrientationAssistant || !showCameraFaceArrow) null else activeInstruction.viewMove,
                     currentWholeCubeRotation = if (state.showOrientationAssistant) {
                         orientationGuidance.activeStep
                     } else {
@@ -468,7 +480,7 @@ fun ArSolvingScreen(
                     highlightFrontAndTopCenters = state.showOrientationAssistant,
                     isCorrectionMove = state.showWrongMoveCorrectionArrow,
                     animationSpeed = effectiveSpeed,
-                    oneShotDemo = true,
+                    oneShotDemo = state.showOrientationAssistant,
                     replayNonce = replayNonce,
                     animationPaused = if (state.showOrientationAssistant) false else effectiveDemoPaused,
                     showColorblindGlyphs = preferences.colorblindSymbols,
@@ -610,9 +622,13 @@ fun ArSolvingScreen(
                             state.verification.state == VerificationState.DESYNCHRONIZED ->
                                 CubeGuideColors.WarningAmber to "Orientation Uncertain — Tap to Position Cube"
                             activeInstruction.isHiddenBackFace ->
-                                CubeGuideColors.WarningAmber to "Back Face Turn — Follow 3D Guide & Tap Next"
-                            isTrackingLocked ->
+                                CubeGuideColors.WarningAmber to "Back face — follow 3D, tap Next"
+                            isTrackingLocked &&
+                                state.lastOrientationMatchScore >= 8 &&
+                                state.verification.state != VerificationState.DESYNCHRONIZED ->
                                 CubeGuideColors.SuccessGreen to "AR Locked • Orientation Matched"
+                            isTrackingLocked ->
+                                CubeGuideColors.WarningAmber to "AR Locked — Adjust Cube Alignment"
                             else ->
                                 CubeGuideColors.AccentCyan to "Manual check active — use 3D guide & tap Next"
                         }
@@ -786,6 +802,42 @@ fun ArSolvingScreen(
                     }
                 }
             }
+            // Minimal single-line camera text ONLY when the cube needs to be turned around
+            val turnAroundText = if (!state.showOrientationAssistant &&
+                verState != VerificationState.WRONG_MOVE &&
+                verState != VerificationState.DESYNCHRONIZED
+            ) {
+                UnifiedMoveInstruction.turnAroundCameraText(
+                    instruction = activeInstruction,
+                    isTrackingLocked = isTrackingLocked,
+                    observedOrientation = state.lastObservedOrientation
+                )
+            } else {
+                null
+            }
+            if (turnAroundText != null) {
+                Surface(
+                    color = CubeGuideColors.HudScrim,
+                    border = BorderStroke(
+                        1.dp,
+                        if (activeInstruction.isHiddenBackFace) CubeGuideColors.WarningAmber.copy(alpha = 0.75f)
+                        else WholeCubeEmerald.copy(alpha = 0.75f)
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = turnAroundText,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (activeInstruction.isHiddenBackFace) CubeGuideColors.WarningAmber else WholeCubeEmerald,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                    )
+                }
+            }
         }
 
         // =========================================================================
@@ -809,6 +861,7 @@ fun ArSolvingScreen(
                     onCycleAnimationSpeed()
                 },
                 onDemoComplete = onOrientationDemoComplete,
+                onDismiss = onDismissOrientationAssistant,
                 onConfirmStep = onConfirmOrientationHeld,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1093,13 +1146,41 @@ private fun BeginnerTutorBottomPanel(
             Spacer(Modifier.height(8.dp))
 
             // Holding orientation quick reference bar (tappable to open Step-by-Step Orientation Assistant)
+            val observedOri = state.lastObservedOrientation
+            val isGripAligned = observedOri == null || observedOri.id == state.verification.activeOrientation.id
+            val isStepAligned = isTrackingLocked &&
+                isGripAligned &&
+                !instruction.isHiddenBackFace &&
+                state.lastOrientationMatchScore >= 8 &&
+                state.verification.state != VerificationState.DESYNCHRONIZED &&
+                state.verification.state != VerificationState.WRONG_MOVE
+            val badgeLabel = when {
+                instruction.isHiddenBackFace -> "Tap Next"
+                !isGripAligned && isTrackingLocked -> "Rotated"
+                isStepAligned -> "Matched"
+                state.verification.state == VerificationState.DESYNCHRONIZED -> "Check grip"
+                isTrackingLocked -> "Checking..."
+                else -> "Position guide"
+            }
+            val badgeColor = when {
+                instruction.isHiddenBackFace -> CubeGuideColors.WarningAmber
+                !isGripAligned && isTrackingLocked -> WholeCubeEmerald
+                isStepAligned -> CubeGuideColors.SuccessGreen
+                state.verification.state == VerificationState.DESYNCHRONIZED -> CubeGuideColors.WarningAmber
+                isTrackingLocked -> CubeGuideColors.AccentCyan
+                else -> WholeCubeEmerald
+            }
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = CubeGuideColors.Surface1,
                 border = BorderStroke(
                     1.dp,
-                    if (isTrackingLocked) CubeGuideColors.SuccessGreen.copy(alpha = 0.40f)
-                    else CubeGuideColors.BorderSubtle
+                    when {
+                        instruction.isHiddenBackFace -> CubeGuideColors.WarningAmber.copy(alpha = 0.50f)
+                        isStepAligned -> CubeGuideColors.SuccessGreen.copy(alpha = 0.40f)
+                        state.verification.state == VerificationState.DESYNCHRONIZED -> CubeGuideColors.WarningAmber.copy(alpha = 0.45f)
+                        else -> CubeGuideColors.BorderSubtle
+                    }
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1132,9 +1213,9 @@ private fun BeginnerTutorBottomPanel(
                         )
                     }
                     Text(
-                        text = if (isTrackingLocked) "Matched" else "Position guide",
+                        text = badgeLabel,
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (isTrackingLocked) CubeGuideColors.SuccessGreen else WholeCubeEmerald
+                        color = badgeColor
                     )
                 }
             }
@@ -1165,12 +1246,12 @@ private fun BeginnerTutorBottomPanel(
                             highlightTargetFace = tutorMove?.face,
                             isCorrectionMove = state.showWrongMoveCorrectionArrow,
                             animationSpeed = animationSpeed,
-                            oneShotDemo = true,
+                            oneShotDemo = false,
                             replayNonce = replayNonce,
                             animationPaused = demoPaused,
                             showColorblindGlyphs = showColorblindGlyphs,
                             interactive = true,
-                            targetViewportFill = 0.64f,
+                            targetViewportFill = 0.54f,
                             viewAnglesTrigger = viewAnglesTrigger,
                             backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
                             modifier = Modifier.fillMaxSize()
@@ -1186,11 +1267,12 @@ private fun BeginnerTutorBottomPanel(
                             Text(
                                 text = when {
                                     showingObservedWrong -> "Observed Cube"
+                                    instruction.isHiddenBackFace -> "Back View (${instruction.targetCenterColor?.displayName ?: "Back"})"
                                     demoPaused -> "3D Demo • Paused"
                                     else -> "3D Demo • ${animationSpeed.label}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (showingObservedWrong) CubeGuideColors.WarningAmber else CubeGuideColors.TextSecondary,
+                                color = if (showingObservedWrong || instruction.isHiddenBackFace) CubeGuideColors.WarningAmber else CubeGuideColors.TextSecondary,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
@@ -1278,12 +1360,12 @@ private fun BeginnerTutorBottomPanel(
                                 highlightTargetFace = tutorMove?.face,
                                 isCorrectionMove = state.showWrongMoveCorrectionArrow,
                                 animationSpeed = animationSpeed,
-                                oneShotDemo = true,
+                                oneShotDemo = false,
                                 replayNonce = replayNonce,
                                 animationPaused = demoPaused,
                                 showColorblindGlyphs = showColorblindGlyphs,
                                 interactive = true,
-                                targetViewportFill = 0.66f,
+                                targetViewportFill = 0.50f,
                                 viewAnglesTrigger = viewAnglesTrigger,
                                 backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
                                 modifier = Modifier.fillMaxSize()
@@ -1299,12 +1381,13 @@ private fun BeginnerTutorBottomPanel(
                                 Text(
                                     text = when {
                                         showingObservedWrong -> "Observed"
+                                        instruction.isHiddenBackFace -> "Back (${instruction.targetCenterColor?.displayName ?: "B"})"
                                         demoPaused -> "Paused"
                                         animationSpeed != AnimationSpeed.NORMAL -> "3D • ${animationSpeed.shortBadge}"
                                         else -> "3D Demo"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (showingObservedWrong) CubeGuideColors.WarningAmber else CubeGuideColors.TextSecondary,
+                                    color = if (showingObservedWrong || instruction.isHiddenBackFace) CubeGuideColors.WarningAmber else CubeGuideColors.TextSecondary,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
@@ -1572,6 +1655,7 @@ private fun OrientationAssistantPanel(
     onReplay: () -> Unit,
     onCycleSpeed: () -> Unit,
     onDemoComplete: () -> Unit,
+    onDismiss: () -> Unit,
     onConfirmStep: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1631,6 +1715,17 @@ private fun OrientationAssistantPanel(
                         text = "Turn ${guidance.currentStepNumber} of ${guidance.totalPlannedSteps}",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = CubeGuideColors.TextSecondary
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Close position guide",
+                        tint = CubeGuideColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -1706,12 +1801,12 @@ private fun OrientationAssistantPanel(
                                 highlightTargetFace = null,
                                 highlightFrontAndTopCenters = false,
                                 animationSpeed = animationSpeed,
-                                oneShotDemo = true,
+                                oneShotDemo = false,
                                 replayNonce = replayNonce,
                                 animationPaused = false,
                                 showColorblindGlyphs = showColorblindGlyphs,
                                 interactive = true,
-                                targetViewportFill = 0.64f,
+                                targetViewportFill = 0.48f,
                                 viewAnglesTrigger = viewAnglesTrigger,
                                 backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f),
                                 onDemoAnimationComplete = onDemoComplete,
@@ -1750,7 +1845,7 @@ private fun OrientationAssistantPanel(
                                 highlightFrontAndTopCenters = true,
                                 showColorblindGlyphs = showColorblindGlyphs,
                                 interactive = false,
-                                targetViewportFill = 0.68f,
+                                targetViewportFill = 0.54f,
                                 viewAnglesTrigger = 1 to (
                                     UnifiedMoveInstruction.FRONT_FACING_YAW_DEG to
                                         UnifiedMoveInstruction.FRONT_FACING_PITCH_DEG
@@ -1792,7 +1887,7 @@ private fun OrientationAssistantPanel(
                             highlightFrontAndTopCenters = true,
                             showColorblindGlyphs = showColorblindGlyphs,
                             interactive = true,
-                            targetViewportFill = 0.64f,
+                            targetViewportFill = 0.54f,
                             viewAnglesTrigger = 1 to (
                                 UnifiedMoveInstruction.FRONT_FACING_YAW_DEG to
                                     UnifiedMoveInstruction.FRONT_FACING_PITCH_DEG

@@ -144,6 +144,18 @@ def main() -> int:
     if not args.checkpoint.exists():
         raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint}")
 
+    # Guard against accidentally exporting a defective Experiment 1 checkpoint under Experiment 2 config
+    sibling_state = args.checkpoint.parent / "training_state.json"
+    if sibling_state.exists():
+        st = json.loads(sibling_state.read_text(encoding="utf-8"))
+        prev_pp = (st.get("config") or {}).get("include_preprocessing", True)
+        cur_pp = cfg.get("include_preprocessing", False)
+        if bool(prev_pp) != bool(cur_pp):
+            raise RuntimeError(
+                f"Refusing to export mismatched preprocessing contract: checkpoint include_preprocessing={prev_pp}, "
+                f"config include_preprocessing={cur_pp}."
+            )
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     fp32_path = args.out_dir / cfg["export"]["fp32_filename"]
     int8_path = args.out_dir / cfg["export"]["int8_filename"]

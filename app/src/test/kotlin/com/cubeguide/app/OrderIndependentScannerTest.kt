@@ -506,6 +506,24 @@ class OrderIndependentScannerTest {
         assertEquals(0, resFlipped.uniqueValidSolutionCount)
     }
 
+    @Test
+    fun symmetricRLB2ScannedUprightInAnyStartingFaceOrderRecoversExactPhysicalCube() {
+        for (seq in listOf("R L B2", "R L F2", "R L F2 B2", "R L")) {
+            val expected = CubeState.SOLVED.applyMoves(seq)
+            for (startIdx in 0 until 6) {
+                val order = List(6) { k -> Face.ALL[(startIdx + k) % 6] }
+                val unordered = order.map { expected.faceStickers(it) }
+                val result = CubeStateReconstructor.reconstructFromColorFaces(unordered)
+                assertTrue(result.isValid)
+                assertEquals(
+                    "Scanning '$seq' upright starting with ${order[0]} must recover exact state (not 180°-inverted twin)",
+                    expected,
+                    result.cubeState
+                )
+            }
+        }
+    }
+
     // ---- Scenario 14: Rescanning a specific face preserves the other 5 valid faces ----
     @Test
     fun scenario14_singleFaceRescanReplacesOnlyTargetSlotAndPreservesOtherFive() {

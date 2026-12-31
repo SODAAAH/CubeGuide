@@ -48,7 +48,8 @@ data class OrientationGuidanceSnapshot(
 }
 
 class OrientationGuidanceMachine(
-    private val settleWindowMs: Long = 280L
+    private val settleWindowMs: Long = 280L,
+    private val dropoutGraceMs: Long = 280L
 ) {
     private var state: OrientationGuidanceState = OrientationGuidanceState.ORIENTATION_REQUIRED
     private var currentOrientation: CubeOrientation = CubeOrientation.IDENTITY
@@ -61,6 +62,7 @@ class OrientationGuidanceMachine(
 
     private var pendingOrientId: Int = -1
     private var pendingSinceMs: Long = 0L
+    private var lastValidPendingMs: Long = 0L
 
     fun start(
         canonicalState: CubeState,
@@ -125,7 +127,9 @@ class OrientationGuidanceMachine(
         }
 
         if (trackingStatus == TrackingStatus.LOST_FALLBACK || observedFront9 == null || observedFront9.size != 9) {
-            clearPending()
+            if (pendingOrientId < 0 || (nowMs - lastValidPendingMs) > dropoutGraceMs) {
+                clearPending()
+            }
             state = OrientationGuidanceState.TRACKING_LOST
             statusMessage = "Camera lost sight of the cube — follow the 3D cubes and confirm below."
             return buildSnapshot(canonicalState)
@@ -281,16 +285,19 @@ class OrientationGuidanceMachine(
 
     private fun advancePending(orientId: Int, nowMs: Long): Boolean {
         if (pendingOrientId == orientId) {
+            lastValidPendingMs = nowMs
             return (nowMs - pendingSinceMs) >= settleWindowMs
         }
         pendingOrientId = orientId
         pendingSinceMs = nowMs
+        lastValidPendingMs = nowMs
         return settleWindowMs <= 0L
     }
 
     private fun clearPending() {
         pendingOrientId = -1
         pendingSinceMs = 0L
+        lastValidPendingMs = 0L
     }
 
     private fun buildRotationSteps(canonicalState: CubeState): List<WholeCubeRotationStep> {

@@ -339,4 +339,39 @@ class MoveGuidanceAndArSyncTest {
         val frontCenterGlZ = mv[10] * 0.0285f + mv[14]
         assertEquals(-frontPlaneZ.toFloat(), frontCenterGlZ, 1e-5f)
     }
+
+    @Test
+    fun shouldShowCameraFaceArrowHidesBackFaceAndMismatchedGrips() {
+        val id = CubeOrientation.IDENTITY
+        val upsideDown = CubeOrientation.findByFrontAndUp(Face.F, Face.D)!!
+
+        // Locked, visible, aligned -> show arrow
+        assertTrue(UnifiedMoveInstruction.shouldShowCameraFaceArrow(true, false, id, id))
+        assertTrue(UnifiedMoveInstruction.shouldShowCameraFaceArrow(true, false, id, null))
+        // Hidden back face -> NEVER draw buried rear arrow
+        assertFalse(UnifiedMoveInstruction.shouldShowCameraFaceArrow(true, true, id, id))
+        // Mismatched grip (e.g. Top White vs Top Yellow) -> NEVER draw arrow on wrong layer
+        assertFalse(UnifiedMoveInstruction.shouldShowCameraFaceArrow(true, false, id, upsideDown))
+        // Unlocked -> hide
+        assertFalse(UnifiedMoveInstruction.shouldShowCameraFaceArrow(false, false, id, id))
+    }
+
+    @Test
+    fun turnAroundCameraTextAppearsOnlyWhenCubeNeedsTurningOrBackFace() {
+        val id = CubeOrientation.IDENTITY
+        val upsideDown = CubeOrientation.findByFrontAndUp(Face.F, Face.D)!!
+        val backFront = CubeOrientation.findByFrontAndUp(Face.B, Face.U)!!
+
+        val frontMove = UnifiedMoveInstruction.buildForMove(CubeState.SOLVED, CubeMove.parse("R")!!, id, 0, 5)
+        // Aligned visible move -> no clutter text
+        assertNull(UnifiedMoveInstruction.turnAroundCameraText(frontMove, true, id))
+        assertNull(UnifiedMoveInstruction.turnAroundCameraText(frontMove, false, upsideDown))
+        // Upside-down or turned-around cube -> clear single-line text
+        assertTrue(UnifiedMoveInstruction.turnAroundCameraText(frontMove, true, upsideDown)!!.contains("upside down", ignoreCase = true))
+        assertTrue(UnifiedMoveInstruction.turnAroundCameraText(frontMove, true, backFront)!!.contains("Turn cube around", ignoreCase = true))
+
+        // Back-face move -> clear turn-around text
+        val backMove = UnifiedMoveInstruction.buildForMove(CubeState.SOLVED, CubeMove.parse("B2")!!, id, 0, 5)
+        assertTrue(UnifiedMoveInstruction.turnAroundCameraText(backMove, true, id)!!.contains("Turn cube around", ignoreCase = true))
+    }
 }

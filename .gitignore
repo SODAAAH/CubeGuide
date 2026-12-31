@@ -29,6 +29,7 @@ ml/data/
 ml/checkpoints/
 ml/runs/
 ml/artifacts/
+ml/pretrained_eval/weights/
 ml/dataset_manifest.csv
 ml/exports/*.keras
 ml/exports/*.h5

@@ -167,6 +167,51 @@ data class UnifiedMoveInstruction(
         /** Exact front-facing camera angles for target reference cubes (Front face square-on, Top clearly visible). */
         const val FRONT_FACING_YAW_DEG = 0f
         const val FRONT_FACING_PITCH_DEG = 18f
+
+        /**
+         * Only draw a single-layer AR arrow on the live camera when the cube is locked, the target
+         * face is visible (never hidden Back face), and the user's physical grip matches the guide.
+         */
+        fun shouldShowCameraFaceArrow(
+            isTrackingLocked: Boolean,
+            isHiddenBackFace: Boolean,
+            activeOrientation: CubeOrientation,
+            observedOrientation: CubeOrientation?
+        ): Boolean {
+            if (!isTrackingLocked || isHiddenBackFace) return false
+            if (observedOrientation != null && observedOrientation.id != activeOrientation.id) return false
+            return true
+        }
+
+        /**
+         * Returns a concise, single-line camera text cue ONLY when the cube needs to be turned
+         * around (hidden Back face or held rotated/upside-down relative to the guide).
+         */
+        fun turnAroundCameraText(
+            instruction: UnifiedMoveInstruction,
+            isTrackingLocked: Boolean,
+            observedOrientation: CubeOrientation?
+        ): String? {
+            if (instruction.isHiddenBackFace) {
+                val color = instruction.targetCenterColor?.displayName ?: "Back"
+                return "Turn cube around — $color back face (or tap Next)"
+            }
+            if (!isTrackingLocked || observedOrientation == null || observedOrientation.id == instruction.activeOrientation.id) {
+                return null
+            }
+            val steps = CubeOrientation.shortestQuarterTurnPath(observedOrientation, instruction.activeOrientation)
+            return when {
+                steps.size == 1 -> steps.first().plainInstruction
+                steps.size == 2 && steps[0] == steps[1] &&
+                    (steps[0] == WholeCubeQuarterTurn.Z_CW || steps[0] == WholeCubeQuarterTurn.Z_CCW) ->
+                    "Cube upside down — put ${instruction.expectedTopColor.displayName} on top"
+                steps.size == 2 && steps[0] == steps[1] &&
+                    (steps[0] == WholeCubeQuarterTurn.Y_LEFT || steps[0] == WholeCubeQuarterTurn.Y_RIGHT) ->
+                    "Turn cube around — face ${instruction.expectedFrontColor.displayName} toward you"
+                else ->
+                    "Turn cube to ${instruction.expectedFrontColor.displayName} front • ${instruction.expectedTopColor.displayName} top"
+            }
+        }
         /**
          * Builds the guaranteed-consistent guidance model for the active step.
          */

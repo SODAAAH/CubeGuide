@@ -158,11 +158,15 @@ fun ScannerScreen(
     val sharedNeural = remember(context) {
         (context.applicationContext as? com.cubeguide.app.CubeGuideApplication)?.sharedNeuralDetector
     }
-    val analyzer = remember(sharedNeural) {
+    val sharedCubeBbox = remember(context) {
+        (context.applicationContext as? com.cubeguide.app.CubeGuideApplication)?.sharedCubeBboxDetector
+    }
+    val analyzer = remember(sharedNeural, sharedCubeBbox) {
         CubeFaceAnalyzer(
             autoHoldMs = 440L,
             orderIndependentMode = true,
-            neuralDetector = sharedNeural
+            neuralDetector = sharedNeural,
+            cubeBboxDetector = sharedCubeBbox
         )
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }

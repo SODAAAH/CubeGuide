@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- ONNX Runtime Android 1.32.0 declares minSdk 24; OnnxCubeBboxDetector isolates all ORT
+         calls behind an API 24+ bridge so API 21-23 devices safely use Classical OpenCV fallback. -->
+    <uses-sdk tools:overrideLibrary="ai.onnxruntime" />
 
     <!-- Offline-first privacy: CAMERA is the sole runtime permission. Zero INTERNET permission. -->
     <uses-permission android:name="android.permission.CAMERA" />

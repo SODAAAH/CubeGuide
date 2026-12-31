@@ -312,6 +312,8 @@ object CubeStateReconstructor {
                                             val score = scoreSolution(
                                                 layout = layout,
                                                 rots = rots,
+                                                rotTiles = rotTiles,
+                                                faceColorIds = faceColorIds,
                                                 identityIds = identityIds,
                                                 clusterDisplayColors = clusterDisplayColors,
                                                 adjacencies = adjacencies
@@ -533,6 +535,8 @@ object CubeStateReconstructor {
     private fun scoreSolution(
         layout: IntArray,
         rots: IntArray,
+        rotTiles: Array<Array<IntArray>>,
+        faceColorIds: List<IntArray>,
         identityIds: IntArray,
         clusterDisplayColors: List<CubeColor>,
         adjacencies: List<ObservedFaceAdjacency>
@@ -583,9 +587,43 @@ object CubeStateReconstructor {
         }
         if (matchesWesternChirality) score += 2.5
 
-        // 3. Minimal rotation tie-breaker
-        val zeroRots = rots.count { it == 0 }
-        score += zeroRots * 0.05
+        // 3. Scan-order-invariant uprightness tie-breaker:
+        // Taking max upright faces across all 24 rigid rotations eliminates arbitrary U=input[0]
+        // bias, and breaking exact 24-orientation ties (like x2 twins where U/D=0 and F/B/R/L=2)
+        // using upright faces in the canonical White-Up/Green-Front display orientation recovers
+        // the exact physical cube regardless of which face was scanned first.
+        var maxUprightFaces = 0
+        var canonicalUprightFaces = 0
+        val canonicalOri = CubeOrientation.ALL_24.firstOrNull { ori ->
+            val s = ori.applyToState(testState)
+            s.centerColor(Face.U) == CubeColor.WHITE && s.centerColor(Face.F) == CubeColor.GREEN
+        } ?: CubeOrientation.ALL_24.firstOrNull { ori ->
+            ori.applyToState(testState).centerColor(Face.U) == CubeColor.WHITE
+        }
+        for (ori in CubeOrientation.ALL_24) {
+            var upright = 0
+            for (newF in Face.ALL) {
+                val oldF = ori.viewToCanonicalFace.getValue(newF)
+                val p0 = ori.stickerPermutation[newF.offset] % 9
+                val extraRot = when (p0) {
+                    0 -> 0
+                    6 -> 1
+                    8 -> 2
+                    2 -> 3
+                    else -> 0
+                }
+                val effRot = (rots[oldF.index] + extraRot) % 4
+                val inputIdx = layout[oldF.index]
+                if (effRot == 0 || rotTiles[inputIdx][effRot].contentEquals(faceColorIds[inputIdx])) {
+                    upright++
+                }
+            }
+            if (upright > maxUprightFaces) maxUprightFaces = upright
+            if (canonicalOri != null && ori.id == canonicalOri.id) {
+                canonicalUprightFaces = upright
+            }
+        }
+        score += maxUprightFaces * 0.80 + canonicalUprightFaces * 0.25
 
         return score
     }

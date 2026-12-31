@@ -7,8 +7,10 @@ import com.cubeguide.app.solver.CubeSolverRepository
 import com.cubeguide.app.system.DeviceCapabilityManager
 import com.cubeguide.app.system.FeedbackController
 import com.cubeguide.app.system.ThermalGovernor
-import com.cubeguide.app.vision.hybrid.LiteRtMobileNetV3FaceDetector
 import com.cubeguide.app.vision.hybrid.NeuralDetectorConfig
+import com.cubeguide.app.vision.hybrid.NeuralFaceKeypointDetector
+import com.cubeguide.app.vision.hybrid.OnnxCubeBboxDetector
+import com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector
 import com.cubeguide.app.vision.tracking.OpenCvInitializer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +32,9 @@ class CubeGuideApplication : Application() {
         private set
     lateinit var feedbackController: FeedbackController
         private set
-    lateinit var sharedNeuralDetector: LiteRtMobileNetV3FaceDetector
+    lateinit var sharedNeuralDetector: OnnxMobileNetV3FaceDetector
+        private set
+    lateinit var sharedCubeBboxDetector: OnnxCubeBboxDetector
         private set
 
     override fun onCreate() {
@@ -43,20 +47,32 @@ class CubeGuideApplication : Application() {
         feedbackController = FeedbackController(this)
 
         val startupProfile = deviceCapabilities.currentProfile
-        sharedNeuralDetector = LiteRtMobileNetV3FaceDetector(
+        sharedNeuralDetector = OnnxMobileNetV3FaceDetector(
             context = this,
             config = NeuralDetectorConfig(
-                inputSize = startupProfile.neuralInputSize,
-                numThreads = startupProfile.neuralThreads,
-                preferGpuDelegate = startupProfile.effectiveTier != com.cubeguide.app.system.PerformanceTier.LOW
+                inputSize = 320,
+                numThreads = startupProfile.neuralThreads.coerceIn(1, 2),
+                preferGpuDelegate = false,
+                modelAssetPath = OnnxMobileNetV3FaceDetector.DEFAULT_MODEL_ASSET_PATH
+            )
+        )
+        sharedCubeBboxDetector = OnnxCubeBboxDetector(
+            context = this,
+            config = com.cubeguide.app.vision.hybrid.CubeBboxDetectorConfig(
+                // Pin to 2 threads so ORT stays on Cortex-A78 big cores instead of spilling onto A55 cores
+                numThreads = startupProfile.neuralThreads.coerceIn(1, 2)
             )
         )
 
         // Warm up native solver tables (~1.5 MB RAM), SQLite history, and thermal state off main thread.
-        // On low-RAM devices (<2.6 GB or isLowRamDevice), defer OpenCV native loading until the camera opens.
+        // On low-RAM devices (<2.6 GB or isLowRamDevice), defer OpenCV & ONNX native loading until camera opens.
         appScope.launch {
             if (!startupProfile.deferOpenCvWarmup) {
                 OpenCvInitializer.ensureInitialized()
+                if (startupProfile.allowNeuralInference) {
+                    sharedCubeBboxDetector.ensureLoaded()
+                    sharedNeuralDetector.ensureLoaded()
+                }
             }
             solverRepository.warmup()
             historyDb.loadAll()

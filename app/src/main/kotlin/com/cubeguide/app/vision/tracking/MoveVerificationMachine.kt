@@ -46,7 +46,9 @@ data class VerificationSnapshot(
  */
 class MoveVerificationMachine(
     private val settleWindowMs: Long = 350L,
-    private val desyncTimeoutMs: Long = 2600L
+    private val desyncTimeoutMs: Long = 2600L,
+    private val dropoutGraceMs: Long = 280L,
+    private val autoRemapOrientation: Boolean = true
 ) {
     private var currentState: VerificationState = VerificationState.WAITING
     private var activeOrientation: CubeOrientation = CubeOrientation.IDENTITY
@@ -55,6 +57,7 @@ class MoveVerificationMachine(
     private var pendingMove: CubeMove? = null
     private var pendingOrientation: CubeOrientation? = null
     private var pendingSinceMs: Long = 0L
+    private var lastValidPendingMs: Long = 0L
     private var unmatchedSinceMs: Long = 0L
 
     private enum class CandidateKind {
@@ -112,7 +115,11 @@ class MoveVerificationMachine(
 
         if (trackingStatus == TrackingStatus.LOST_FALLBACK || observedFront9 == null || observedFront9.size != 9) {
             currentState = VerificationState.TRACKING_LOST
-            clearPending()
+            // Preserve in-flight settle timer across brief glare/blur dropouts (<= dropoutGraceMs)
+            // so real handheld micro-flicker cannot reset auto-advance forever.
+            if (pendingKind == CandidateKind.NONE || (nowMs - lastValidPendingMs) > dropoutGraceMs) {
+                clearPending()
+            }
             val remapped = activeOrientation.remapCanonicalMoveToView(canonicalTargetMove)
             return VerificationSnapshot(
                 state = VerificationState.TRACKING_LOST,
@@ -126,14 +133,41 @@ class MoveVerificationMachine(
         val remappedNow = activeOrientation.remapCanonicalMoveToView(canonicalTargetMove)
         val isHiddenBack = remappedNow.face == Face.B
 
-        // 1. Check if observation matches S_t (unchanged, or whole-cube rotated)
+        val expectedNextState = canonicalCurrentState.applyMove(canonicalTargetMove)
+        val nextMatchEarly = if (autoAdvanceEnabled && !isHiddenBack) {
+            bestFaceMatch(expectedNextState, observedFront9, activeOrientation)
+        } else {
+            activeOrientation to 0
+        }
+
+        // 1. Check if observation matches S_t (unchanged, or whole-cube rotated).
+        // When a turn changes only 1 front-face sticker (e.g. current=8/9, next=9/9 exact),
+        // let the strictly-better exact S_{t+1} check below proceed instead of deadlocking.
         val currentMatches = CubeOrientation.matchFrontFace(canonicalCurrentState, observedFront9)
         val bestCurrent = currentMatches.first()
-        if (bestCurrent.second >= 8) {
+        val currentInActiveScore = countFrontMatch(canonicalCurrentState, observedFront9, activeOrientation)
+        val nextInActiveScore = if (autoAdvanceEnabled && !isHiddenBack) {
+            countFrontMatch(expectedNextState, observedFront9, activeOrientation)
+        } else {
+            0
+        }
+        val exactNextStrictlyBeatsCurrent =
+            autoAdvanceEnabled && !isHiddenBack && nextMatchEarly.second == 9 && bestCurrent.second < 9
+        // For front-face turns (F, F', F2), S_0 rolled by 90°/180° (F/L, F/R, F/D) presents
+        // identical front stickers to S_{t+1} upright (F/U) — and B/B'/B2 tie the same rolled
+        // front face. In fixed-grip mode (!autoRemapOrientation), trust the upright S_{t+1}
+        // match (>=8/9) once upright S_0 no longer matches (<8/9), and score neighbors in-grip.
+        val fixedGripNextWins =
+            !autoRemapOrientation &&
+                autoAdvanceEnabled &&
+                !isHiddenBack &&
+                ((nextInActiveScore >= 8 && currentInActiveScore < 8) ||
+                    (nextInActiveScore == 9 && currentInActiveScore < 9))
+        if (bestCurrent.second >= 8 && !exactNextStrictlyBeatsCurrent && !fixedGripNextWins) {
             // Check if user rotated the whole cube cleanly in their hands
             val secondCurrent = currentMatches.getOrNull(1)
             val uniqueCurrent = secondCurrent == null || bestCurrent.second > secondCurrent.second
-            if (uniqueCurrent && bestCurrent.first.id != activeOrientation.id) {
+            if (autoRemapOrientation && uniqueCurrent && bestCurrent.first.id != activeOrientation.id) {
                 activeOrientation = bestCurrent.first
             }
             val updatedRemapped = activeOrientation.remapCanonicalMoveToView(canonicalTargetMove)
@@ -146,7 +180,12 @@ class MoveVerificationMachine(
                 activeOrientation = activeOrientation,
                 remappedTargetMove = updatedRemapped,
                 isHiddenBackFace = updatedBack,
-                userMessage = if (updatedBack) "Back face hidden — tap Next after turning" else ""
+                userMessage = when {
+                    updatedBack -> "Back face hidden — tap Next after turning"
+                    bestCurrent.first.id != activeOrientation.id && currentInActiveScore < 8 ->
+                        "Cube rotated — turn to match Front & Top"
+                    else -> ""
+                }
             )
         }
 
@@ -164,8 +203,7 @@ class MoveVerificationMachine(
         }
 
         // 2. Score S_{t+1} (expected next state) and all 17 alternate 1-move neighbors
-        val expectedNextState = canonicalCurrentState.applyMove(canonicalTargetMove)
-        val nextMatch = bestFaceMatch(expectedNextState, observedFront9, activeOrientation)
+        val nextMatch = nextMatchEarly
 
         var bestWrongMove: CubeMove? = null
         var bestWrongScore = -1
@@ -175,7 +213,11 @@ class MoveVerificationMachine(
         for (altMove in CubeMove.ALL_18) {
             if (altMove == canonicalTargetMove) continue
             val altState = canonicalCurrentState.applyMove(altMove)
-            val (orient, score) = bestFaceMatch(altState, observedFront9, activeOrientation)
+            val (orient, score) = if (fixedGripNextWins) {
+                activeOrientation to countFrontMatch(altState, observedFront9, activeOrientation)
+            } else {
+                bestFaceMatch(altState, observedFront9, activeOrientation)
+            }
             if (score > bestWrongScore) {
                 bestWrongScore = score
                 bestWrongMove = altMove
@@ -194,11 +236,12 @@ class MoveVerificationMachine(
             val settled = advancePending(CandidateKind.HALF_TURN_PARTIAL, bestWrongMove, bestWrongOrient, nowMs)
             unmatchedSinceMs = 0L
             val remainingCanonical = CubeMove(canonicalTargetMove.face, bestWrongMove.quarterTurns)
-            val remainingView = bestWrongOrient.remapCanonicalMoveToView(remainingCanonical)
+            val orientForRemaining = if (autoRemapOrientation && settled) bestWrongOrient else activeOrientation
+            val remainingView = orientForRemaining.remapCanonicalMoveToView(remainingCanonical)
             currentState = VerificationState.WAITING
             return VerificationSnapshot(
                 state = VerificationState.WAITING,
-                activeOrientation = if (settled) bestWrongOrient else activeOrientation,
+                activeOrientation = orientForRemaining,
                 remappedTargetMove = remainingView,
                 isHiddenBackFace = remainingView.face == Face.B,
                 halfTurnRemainingMove = if (settled) remainingView else null,
@@ -206,12 +249,21 @@ class MoveVerificationMachine(
             )
         }
 
-        // 4. Unambiguous match for S_{t+1} (expected move succeeded)
-        if (nextMatch.second >= 8 && nextMatch.second > bestWrongScore) {
+        // 4. Unambiguous match for S_{t+1} (expected move succeeded), or exact 9/9 front-face
+        // match to S_{t+1} that genuinely changed from S_t and ties only because another move
+        // produces the mathematically identical 9 front stickers (unresolvable from front view).
+        val effectiveNextScore = if (fixedGripNextWins) nextInActiveScore else nextMatch.second
+        val unresolvableExactNextTie =
+            effectiveNextScore == 9 &&
+                bestWrongScore == 9 &&
+                (if (fixedGripNextWins) currentInActiveScore < 9 else bestCurrent.second < 9)
+        if (effectiveNextScore >= 8 && (effectiveNextScore > bestWrongScore || unresolvableExactNextTie)) {
             unmatchedSinceMs = 0L
             val settled = advancePending(CandidateKind.CONFIRMED_NEXT, canonicalTargetMove, nextMatch.first, nowMs)
             if (settled) {
-                activeOrientation = nextMatch.first
+                if (autoRemapOrientation) {
+                    activeOrientation = nextMatch.first
+                }
                 currentState = VerificationState.CONFIRMED
                 clearPending()
                 return VerificationSnapshot(
@@ -238,13 +290,14 @@ class MoveVerificationMachine(
             val settled = advancePending(CandidateKind.WRONG_MOVE, bestWrongMove, bestWrongOrient, nowMs)
             if (settled) {
                 currentState = VerificationState.WRONG_MOVE
-                val wrongView = bestWrongOrient.remapCanonicalMoveToView(bestWrongMove)
+                val wrongOrientForHud = if (autoRemapOrientation) bestWrongOrient else activeOrientation
+                val wrongView = wrongOrientForHud.remapCanonicalMoveToView(bestWrongMove)
                 val undoView = wrongView.inverse()
                 val wrongState = canonicalCurrentState.applyMove(bestWrongMove)
                 val explanation = buildWrongMoveExplanation(remappedNow, wrongView)
                 return VerificationSnapshot(
                     state = VerificationState.WRONG_MOVE,
-                    activeOrientation = bestWrongOrient,
+                    activeOrientation = wrongOrientForHud,
                     remappedTargetMove = remappedNow,
                     isHiddenBackFace = false,
                     detectedWrongMove = wrongView,
@@ -300,16 +353,25 @@ class MoveVerificationMachine(
         )
     }
 
+    private fun countFrontMatch(
+        state: CubeState,
+        observedFront9: List<CubeColor>,
+        orientation: CubeOrientation
+    ): Int {
+        val rotated = orientation.applyToState(state).faceStickers(Face.F)
+        var score = 0
+        for (i in 0 until 9) {
+            if (rotated[i] == observedFront9[i]) score++
+        }
+        return score
+    }
+
     private fun bestFaceMatch(
         state: CubeState,
         observedFront9: List<CubeColor>,
         preferredOrientation: CubeOrientation
     ): Pair<CubeOrientation, Int> {
-        val prefRotated = preferredOrientation.applyToState(state).faceStickers(Face.F)
-        var prefScore = 0
-        for (i in 0 until 9) {
-            if (prefRotated[i] == observedFront9[i]) prefScore++
-        }
+        val prefScore = countFrontMatch(state, observedFront9, preferredOrientation)
         if (prefScore == 9) return preferredOrientation to 9
 
         val all = CubeOrientation.matchFrontFace(state, observedFront9)
@@ -325,12 +387,14 @@ class MoveVerificationMachine(
         nowMs: Long
     ): Boolean {
         if (pendingKind == kind && pendingMove == move) {
+            lastValidPendingMs = nowMs
             return (nowMs - pendingSinceMs) >= settleWindowMs
         }
         pendingKind = kind
         pendingMove = move
         pendingOrientation = orientation
         pendingSinceMs = nowMs
+        lastValidPendingMs = nowMs
         return settleWindowMs <= 0L
     }
 
@@ -339,6 +403,7 @@ class MoveVerificationMachine(
         pendingMove = null
         pendingOrientation = null
         pendingSinceMs = 0L
+        lastValidPendingMs = 0L
     }
 
     private fun buildWrongMoveExplanation(expected: CubeMove, actual: CubeMove): String {

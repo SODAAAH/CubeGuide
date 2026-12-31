@@ -1,0 +1,29 @@
+{
+  "table_init_ms": 35,
+  "valid_total": 21,
+  "valid_solved": 21,
+  "valid_replay_ok": 21,
+  "valid_inverse_ok": 21,
+  "solve_success_rate": 1.000000,
+  "invalid_total": 0,
+  "invalid_rejected": 0,
+  "invalid_rejection_rate": 0.000000,
+  "fast_avg_ms": 2.604,
+  "fast_p50_ms": 0.304,
+  "fast_p95_ms": 12.628,
+  "fast_p99_ms": 16.745,
+  "fast_max_ms": 16.745,
+  "solution_len_min": 2,
+  "solution_len_avg": 9.095,
+  "solution_len_p95": 19,
+  "solution_len_max": 20,
+  "solution_length_histogram": {"2": 2, "3": 1, "4": 2, "5": 2, "6": 1, "8": 4, "9": 1, "10": 2, "11": 1, "12": 1, "18": 1, "19": 2, "20": 1},
+  "category_breakdown": {
+    "e2e_reconstructed": {"total": 21, "passed": 21}
+  },
+  "invalid_error_codes": {
+  },
+  "fewest_moves_sample": {"count": 0, "avg_ms": 0.000, "p95_ms": 0.000, "fast_avg_len": 0.000, "fewest_avg_len": 0.000, "improved_count": 0},
+  "failed_valid_count": 0,
+  "false_accept_invalid_count": 0
+}

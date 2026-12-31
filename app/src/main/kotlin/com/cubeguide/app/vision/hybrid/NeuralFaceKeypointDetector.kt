@@ -27,6 +27,7 @@ data class NeuralFaceDetection(
 
 enum class NeuralRuntimeBackend(val label: String) {
     CLASSICAL_FALLBACK("Classical Multi-Cue OpenCV"),
+    ONNX_RUNTIME_CPU_FP32("ONNX Runtime FP32 (MobileNetV3-Small)"),
     LITERT_CPU_XNNPACK("LiteRT INT8 (CPU XNNPACK)"),
     LITERT_GPU_DELEGATE("LiteRT INT8 (GPU Delegate)")
 }

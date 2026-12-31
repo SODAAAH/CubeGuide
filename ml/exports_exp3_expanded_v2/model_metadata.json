@@ -1,0 +1,83 @@
+{
+  "exported_at_utc": "2026-12-31T14:11:41.303179+00:00",
+  "source_checkpoint": "ml/checkpoints_exp4_headcal/best_model.keras",
+  "source_checkpoint_sha256": "d76a9c60ec5ca0eb840fbfc312dbf512ded0b8659b77b75e39388b3f2d990737",
+  "deployment_format": "FP32_ONNX",
+  "is_trained": true,
+  "input_shape": [
+    1,
+    320,
+    320,
+    3
+  ],
+  "output_shape": [
+    1,
+    4,
+    11
+  ],
+  "keras_rebuild_max_abs_diff": 0.0,
+  "tflite_fp32_keras_parity_max_abs_diff": 3e-07,
+  "onnx_fp32_keras_parity_max_abs_diff": 3e-07,
+  "fp32_tflite": {
+    "input_shape": [
+      1,
+      320,
+      320,
+      3
+    ],
+    "input_dtype": "<class 'numpy.float32'>",
+    "output_shape": [
+      1,
+      4,
+      11
+    ],
+    "output_dtype": "<class 'numpy.float32'>",
+    "fp16_tensor_count": 0,
+    "size_mb": 4.0291,
+    "sha256": "080b21c6a37b71585d31775899d4e55737580ff528dff1bcbd336afd40540479",
+    "host_cpu_latency_mean_ms": 4.11,
+    "host_cpu_latency_p95_ms": 4.43
+  },
+  "int8_tflite": {
+    "input_shape": [
+      1,
+      320,
+      320,
+      3
+    ],
+    "input_dtype": "<class 'numpy.uint8'>",
+    "output_shape": [
+      1,
+      4,
+      11
+    ],
+    "output_dtype": "<class 'numpy.float32'>",
+    "fp16_tensor_count": 0,
+    "size_mb": 1.2774,
+    "sha256": "40323bf85313cbc8d3eb704921d767b8934b71c340fe383e406abce00bd602c7",
+    "host_cpu_latency_mean_ms": 22.54,
+    "host_cpu_latency_p95_ms": 20.1,
+    "keras_parity_max_abs_diff": 0.06144
+  },
+  "fp32_onnx": {
+    "path": "ml/exports_exp3_expanded_v2/cubeguide_mbv3_small_320_fp32.onnx",
+    "input_name": "rgb_uint8_input",
+    "input_shape": [
+      1,
+      320,
+      320,
+      3
+    ],
+    "output_name": "Identity:0",
+    "output_shape": [
+      1,
+      4,
+      11
+    ],
+    "size_mb": 4.0327,
+    "sha256": "4531ae8ba754779a76f8f4a3e64c49b939dae201c3d8e9fdb10dc6e6012d069e",
+    "keras_parity_max_abs_diff": 3e-07,
+    "host_cpu_latency_mean_ms": 5.1,
+    "host_cpu_latency_p95_ms": 6.4
+  }
+}

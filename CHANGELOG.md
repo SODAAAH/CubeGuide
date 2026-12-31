@@ -5,6 +5,14 @@ All notable changes to CubeGuide are documented here, reconstructed strictly fro
 ## [1.3.0] — Unreleased *(local build verified, pending release approval)*
 
 ### Added
+- **Bundled offline AI (`MobileNetV3-Small` FP32 ONNX) + Expanded Multi-Orientation Dataset**:
+  - Expanded dataset pipeline (`ml/scripts/generate_expanded_pbr_dataset.py`, `ml/scripts/build_expanded_manifest.py`) covering all 8 usable raw datasets + 2,798 validated multi-orientation 1f/2f/3f all-6-face 3D PBR cubes & 8 confusing hard-negative categories (`22,283` records, `0` cross-split leaks).
+  - Trained Stage-1 BN-frozen top-30 unfreeze (`exp3_expanded_v2`) and Stage-2 head calibration (`exp4_headcal`) while preserving baseline (`cacb8ae8...`) and v1 (`2cd5a549...`) checkpoints untouched; evaluated all 4 models on identical held-out partitions (`ml/scripts/evaluate_and_export_models.py`), achieving best NME across all primary/expanded/test partitions and eliminating confusing hard-negative FPs (`49.09% -> 0.0%`).
+  - Exported pure FP32 ONNX (`3.0e-7` Keras parity, `4.03 MB`) and bundled uncompressed at `app/src/main/assets/models/cubeguide_mbv3_small_320_fp32.onnx`; implemented `OnnxMobileNetV3FaceDetector` (API 24+ ONNX Runtime CPU bridge) wired into `CubeGuideApplication`, `CubeFaceAnalyzer`, and `ArCubeTracker` alongside Stage-0 `cube-detector.fp32.onnx` and Classical OpenCV fallback.
+- **Interactive 3D Rubik's Cube Simulator (`SimulatorScreen`, `CubeSimulatorEngine`)**:
+  - Integrated directly into the Android APK (accessible from Home, strictly isolated from real scan/history state): interactive 3D cube, all 18 standard moves (`U/D/L/R/F/B` CW/Prime/Double), reproducible scrambles, undo/redo/replay/reset, solved & invalid-state detection, offline Rust `min2phase` solving, and guided move playback.
+- **Automated Virtual-Camera Application QA Harness (`ScanFrameSource`, `VirtualCubeCameraRenderer`, `SimulatorApplicationQaHarness`, `AndroidScanPipelineDriver`)**:
+  - Injectable `ScanFrameSource` separating rendered pixels from the hidden ground-truth oracle; drives the real scanning state machine, reconstruction, validation, Rust solver, structured `MoveGuidanceModel` instructions, and `MoveVerificationMachine` strictly through rendered pixels (`10/10` JVM E2E, `5/5` Android 16 emulator E2E, `8/8` positive detections, `0/6` hard-negative FPs).
 - **Universal Android compatibility (`minSdk 21` → `targetSdk 36`)**: Lowered minimum Android version from API 28 (Android 9) to API 21 (Android 5.0) across all 4 ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) with `16 KB` ELF page-size alignment verified for Android 15+/16 Google Play App Bundles (`app-release.aab`).
 - **Dual OpenGL ES 2.0 / 3.0 rendering paths**: Runtime GPU detection with a static GLSL ES 1.00 baseline renderer (`GLTextureView`) and enhanced OpenGL ES 3.0+ rendering path (`uses-gl-es: 0x20000`).
 - **Adaptive hardware & thermal governor**: Added `DeviceCapabilityManager` scaling analysis resolution, tracking frequency, shader tier, and solver thread count to RAM, CPU, GPU, camera level, and thermal pressure. Deferred OpenCV warmup on low-RAM devices.
@@ -22,6 +30,7 @@ All notable changes to CubeGuide are documented here, reconstructed strictly fro
 - **Privacy backup rules**: Excluded local SQLite solve history (`database/`) from cloud Auto Backup in `backup_rules.xml` and `data_extraction_rules.xml`.
 
 ### Fixed
+- **Stationary tracker-predicted anti-oscillation & neural activation**: Fixed `CubeFaceAnalyzer` and `ArCubeTracker` gating neural inference off when `runtimeProfile == null` without calling `ensureLoaded()`, and fixed `tracker-predicted` corner-agreement matching (`< 0.045 * side`, `priorScore = 1.20`, enabled on periodic full-frame refreshes) in `FullFrameCubeLocator` and `CubeFaceAnalyzer` so stationary cubes no longer oscillate between `edge-contour` and `sticker-cluster` quads mid-hold.
 - **Scanner completion stability**: Fixed lifecycle/teardown race when finishing a scan and transitioning to verification/home (`markClosing()` / `nativeLock` guards in `CubeFaceAnalyzer` and `ArCubeTracker`).
 - **KDoc accuracy**: Corrected `CubeFaceAnalyzer.kt` header to reflect that live camera frame analysis currently requires OpenCV initialization rather than silently switching to a pure-Kotlin frame analyzer.
 

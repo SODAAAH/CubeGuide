@@ -1,0 +1,12 @@
+{
+  "total_e2e_cubes": 500,
+  "all_6_faces_captured": 11,
+  "reconstructed_count": 11,
+  "validated_count": 11,
+  "exact_54_sticker_state_match": 11,
+  "rust_solved_and_verified_against_ground_truth": 11,
+  "end_to_end_solve_success_rate": 0.0220,
+  "scan_6face_mean_ms": 306.21,
+  "scan_6face_p95_ms": 453.62,
+  "failure_breakdown": {"DETECTION_FAILURE": 77, "FACE_CAPTURE_INCOMPLETE": 412}
+}

@@ -22,7 +22,7 @@ Reuses & upgrades the existing CubeGuide ML contract:
 
 Hardware Honesty, Sampling & Checkpointing:
   - Explicitly verifies GPU model, VRAM, and live `/GPU:0` matmul execution.
-  - NEVER silently runs full training on CPU (requires `--allow-cpu-smoke-test` capped at <=2 epochs).
+  - Full CPU training requires explicit `--allow-cpu-training`; smoke tests remain capped at <=2 effective epochs.
   - Domain-balanced batch sampling caps black-bg studio cutouts at 16% and excludes unlabeled unknowns.
   - Saves native `tf.train.Checkpoint` (model + AdamW optimizer state + epoch + global_step + loss scale),
     `best_model.keras` (best deployed `val_face_loss`), and `training_state.json` (history + RNG state).
@@ -62,6 +62,9 @@ class FaceAnnotation:
     occlusion_score: float                   # 0.0 (unoccluded) .. 1.0 (fully occluded)
     center_color: str
     stickers_9: List[str]
+    # Existing annotations default to supervised; derived geometry can opt out.
+    has_occlusion_label: bool = True
+    has_landmark_confidence_label: bool = True
 
 
 @dataclass
@@ -276,7 +279,10 @@ def compute_corner_nme(pred_corners: List[Tuple[float, float]], gt_corners: List
     return best
 
 
-def load_manifest_jsonl(path: pathlib.Path) -> List[SampleRecord]:
+def load_manifest_jsonl(
+    path: pathlib.Path,
+    face_corner_candidates_path: Optional[pathlib.Path] = None,
+) -> List[SampleRecord]:
     out: List[SampleRecord] = []
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -290,6 +296,10 @@ def load_manifest_jsonl(path: pathlib.Path) -> List[SampleRecord]:
                     occlusion_score=float(fa.get("occlusion_score", 0.0)),
                     center_color=str(fa.get("center_color", "unknown")),
                     stickers_9=[str(s) for s in fa.get("stickers_9", [])],
+                    has_occlusion_label=bool(fa.get("has_occlusion_label", True)),
+                    has_landmark_confidence_label=bool(
+                        fa.get("has_landmark_confidence_label", True)
+                    ),
                 )
                 for fa in row.get("faces", [])
                 if len(fa.get("corners_norm", [])) == 4
@@ -320,13 +330,356 @@ def load_manifest_jsonl(path: pathlib.Path) -> List[SampleRecord]:
                     dhash=str(row.get("dhash", "")),
                 )
             )
+
+    if face_corner_candidates_path is not None:
+        _apply_face_corner_candidate_overlay(out, face_corner_candidates_path)
     return out
+
+
+def _apply_face_corner_candidate_overlay(
+    records: List[SampleRecord],
+    candidate_path: pathlib.Path,
+) -> None:
+    """
+    Apply quality-gated derived face corners in memory.
+
+    The unified manifest is never modified. Only matching project train/val
+    records may receive derived corner supervision. Candidate annotations
+    deliberately do not supervise occlusion, landmark confidence, or stickers.
+    """
+    candidate_path = pathlib.Path(candidate_path)
+    if not candidate_path.is_file():
+        raise FileNotFoundError(
+            f"Face-corner candidate file not found: {candidate_path}"
+        )
+
+    expected_positions = {
+        "A": [1, 15, 14, 2, 16, 24, 3, 17, 25],
+        "B": [4, 18, 26, 5, 19, 20, 6, 7, 8],
+        "C": [13, 23, 27, 12, 22, 21, 11, 10, 9],
+    }
+    max_loo_p90_px = 8.0
+
+    by_path: Dict[str, SampleRecord] = {}
+    for rec in records:
+        if rec.image_path in by_path:
+            raise RuntimeError(
+                f"Duplicate image_path in base manifest: {rec.image_path}"
+            )
+        by_path[rec.image_path] = rec
+
+    seen = set()
+    applied = 0
+
+    with candidate_path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Invalid candidate JSON at line {line_number}: {exc}"
+                ) from exc
+
+            image_path = str(row.get("image_path", ""))
+            if not image_path:
+                raise RuntimeError(
+                    f"Candidate line {line_number} has no image_path"
+                )
+            if image_path in seen:
+                raise RuntimeError(f"Duplicate candidate path: {image_path}")
+            seen.add(image_path)
+
+            rec = by_path.get(image_path)
+            if rec is None:
+                raise RuntimeError(
+                    f"Candidate does not match a manifest record: {image_path}"
+                )
+
+            if row.get("source_id") != "hf_seandavidreed" or rec.source_id != "hf_seandavidreed":
+                raise RuntimeError(
+                    f"Unexpected candidate source for {image_path}"
+                )
+
+            if row.get("split") not in ("train", "val"):
+                raise RuntimeError(
+                    f"Candidate project split must be train or val: "
+                    f"{image_path} ({row.get('split')})"
+                )
+            if row.get("split") != rec.split:
+                raise RuntimeError(
+                    f"Candidate/manifest split mismatch for {image_path}"
+                )
+            if row.get("group_id") != rec.group_id:
+                raise RuntimeError(
+                    f"Candidate/manifest group mismatch for {image_path}"
+                )
+
+            original = row.get("original_manifest_record")
+            if not isinstance(original, dict):
+                raise RuntimeError(
+                    f"Missing embedded original manifest record: {image_path}"
+                )
+
+            for key in ("image_path", "source_id", "split", "group_id"):
+                expected = getattr(rec, key)
+                if original.get(key) != expected:
+                    raise RuntimeError(
+                        f"Embedded original {key} mismatch for {image_path}"
+                    )
+
+            if original.get("has_face_corners") or original.get("faces"):
+                raise RuntimeError(
+                    f"Candidate base record is not bbox-only: {image_path}"
+                )
+            if not original.get("has_cube_bbox") or original.get("cube_bbox_norm") is None:
+                raise RuntimeError(
+                    f"Candidate has no original cube bbox supervision: {image_path}"
+                )
+            if rec.has_face_corners or rec.faces:
+                raise RuntimeError(
+                    f"Refusing to replace existing face annotations: {image_path}"
+                )
+            if not rec.has_cube_bbox or rec.cube_bbox_norm is None:
+                raise RuntimeError(
+                    f"Base record has no cube bbox: {image_path}"
+                )
+
+            width = int(row.get("image_width", -1))
+            height = int(row.get("image_height", -1))
+            if width != int(original.get("width", -2)) or height != int(original.get("height", -2)):
+                raise RuntimeError(
+                    f"Candidate image dimensions mismatch: {image_path}"
+                )
+
+            derived = row.get("derived_faces")
+            if not isinstance(derived, list) or len(derived) != 3:
+                raise RuntimeError(
+                    f"Expected exactly three derived faces: {image_path}"
+                )
+
+            groups = [face.get("group_id") for face in derived]
+            if len(set(groups)) != 3 or set(groups) != {"A", "B", "C"}:
+                raise RuntimeError(
+                    f"Expected one each of face groups A/B/C: {image_path}"
+                )
+
+            derived_faces = []
+            for face in derived:
+                group = face["group_id"]
+                if face.get("positions") != expected_positions[group]:
+                    raise RuntimeError(
+                        f"Unexpected sticker-position mapping for "
+                        f"{image_path}, group {group}"
+                    )
+
+                quality = face.get("quality")
+                if not isinstance(quality, dict):
+                    raise RuntimeError(
+                        f"Missing geometry quality metadata: {image_path}, {group}"
+                    )
+                if quality.get("method") != "area_centroid_homography":
+                    raise RuntimeError(
+                        f"Unexpected geometry method: {image_path}, {group}"
+                    )
+                if quality.get("corners_inside_image") is not True or quality.get("convex") is not True:
+                    raise RuntimeError(
+                        f"Candidate geometry failed inside-image/convex checks: "
+                        f"{image_path}, {group}"
+                    )
+
+                p90 = float(quality.get("loo_p90_px", float("nan")))
+                if not math.isfinite(p90) or p90 > max_loo_p90_px:
+                    raise RuntimeError(
+                        f"Candidate exceeds LOO P90 threshold: "
+                        f"{image_path}, {group}, {p90}"
+                    )
+
+                raw_points = face.get("corners_norm")
+                if not isinstance(raw_points, list) or len(raw_points) != 4:
+                    raise RuntimeError(
+                        f"Expected four normalized corners: {image_path}, {group}"
+                    )
+
+                points = []
+                for point in raw_points:
+                    if not isinstance(point, (list, tuple)) or len(point) != 2:
+                        raise RuntimeError(
+                            f"Malformed corner point: {image_path}, {group}"
+                        )
+                    x, y = float(point[0]), float(point[1])
+                    if not math.isfinite(x) or not math.isfinite(y) or not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                        raise RuntimeError(
+                            f"Corner outside normalized image bounds: "
+                            f"{image_path}, {group}"
+                        )
+                    points.append((x, y))
+
+                crosses = []
+                for i in range(4):
+                    a = points[i]
+                    b = points[(i + 1) % 4]
+                    c = points[(i + 2) % 4]
+                    cross = (
+                        (b[0] - a[0]) * (c[1] - b[1])
+                        - (b[1] - a[1]) * (c[0] - b[0])
+                    )
+                    crosses.append(cross)
+
+                if any(abs(value) < 1e-10 for value in crosses) or not (
+                    all(value > 0 for value in crosses)
+                    or all(value < 0 for value in crosses)
+                ):
+                    raise RuntimeError(
+                        f"Derived corners are not a strictly convex quad: "
+                        f"{image_path}, {group}"
+                    )
+
+                derived_faces.append(
+                    FaceAnnotation(
+                        corners_norm=points,
+                        occlusion_score=0.0,
+                        center_color="unknown",
+                        stickers_9=[],
+                        has_occlusion_label=False,
+                        has_landmark_confidence_label=False,
+                    )
+                )
+
+            rec.faces = derived_faces
+            rec.has_face_corners = True
+            rec.has_face_supervision = True
+            rec.supervision_status = (
+                "full_face_and_bbox"
+                if rec.has_cube_bbox
+                else "face_corners_only"
+            )
+            applied += 1
+
+    if applied == 0:
+        raise RuntimeError("Candidate overlay contained no usable records")
+
+    print(
+        f"[FACE-CORNER OVERLAY] applied={applied} "
+        f"| train={sum(r.split == 'train' and r.has_face_corners for r in records)} "
+        f"| val={sum(r.split == 'val' and r.has_face_corners for r in records)} "
+        f"| project_test_candidates=0"
+    )
+
+
+
+
+
+def load_face_corner_candidate_paths(
+    candidate_path: Optional[pathlib.Path],
+) -> Dict[str, set]:
+    """Returns exact train/val image-path sets from the candidate JSONL."""
+    result = {"train": set(), "val": set()}
+    if candidate_path is None:
+        return result
+
+    candidate_path = pathlib.Path(candidate_path)
+    if not candidate_path.is_file():
+        raise FileNotFoundError(candidate_path)
+
+    seen = set()
+    with candidate_path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            image_path = str(row.get("image_path", ""))
+            split = str(row.get("split", ""))
+
+            if not image_path:
+                raise RuntimeError(
+                    f"Candidate line {line_number} has no image_path"
+                )
+            if split not in result:
+                raise RuntimeError(
+                    f"Candidate line {line_number} has invalid split {split!r}"
+                )
+            if image_path in seen:
+                raise RuntimeError(f"Duplicate candidate image path: {image_path}")
+
+            seen.add(image_path)
+            result[split].add(image_path)
+
+    return result
+
+
+def partition_training_validation_records(
+    base_records: List[SampleRecord],
+    overlay_records: List[SampleRecord],
+    candidate_paths: set,
+):
+    """
+    Training uses overlaid records.
+    Primary validation uses original manifest annotations.
+    Pseudo-validation uses derived faces separately and never selects checkpoints.
+    """
+    base_by_path = {r.image_path: r for r in base_records}
+    overlay_by_path = {r.image_path: r for r in overlay_records}
+
+    if len(base_by_path) != len(base_records):
+        raise RuntimeError("Duplicate image paths in base manifest")
+    if len(overlay_by_path) != len(overlay_records):
+        raise RuntimeError("Duplicate image paths in overlay manifest")
+    if set(base_by_path) != set(overlay_by_path):
+        raise RuntimeError("Base and overlay manifests have different image membership")
+
+    for image_path in candidate_paths:
+        base = base_by_path.get(image_path)
+        overlaid = overlay_by_path.get(image_path)
+
+        if base is None or overlaid is None:
+            raise RuntimeError(f"Candidate has no matching manifest record: {image_path}")
+        if base.split != overlaid.split or base.group_id != overlaid.group_id:
+            raise RuntimeError(f"Candidate changed split/group identity: {image_path}")
+        if base.has_face_corners or base.faces:
+            raise RuntimeError(
+                f"Candidate base record unexpectedly has face labels: {image_path}"
+            )
+        if not overlaid.has_face_corners or not overlaid.faces:
+            raise RuntimeError(
+                f"Candidate overlay did not produce face labels: {image_path}"
+            )
+
+    train_records = [
+        r for r in overlay_records
+        if r.split == "train"
+    ]
+
+    # Important: use the original manifest rows here. Candidate images remain
+    # in primary validation for their genuine bbox supervision, but not their
+    # derived pseudo face-corner supervision.
+    primary_val_records = [
+        r for r in base_records
+        if r.split == "val" and r.supervision_status != "unlabeled_unknown"
+    ]
+
+    pseudo_val_records = [
+        overlay_by_path[path]
+        for path in sorted(candidate_paths)
+        if overlay_by_path[path].split == "val"
+    ]
+
+    if any(r.split != "train" for r in train_records):
+        raise RuntimeError("Training partition contains a non-training record")
+    if any(r.split != "val" for r in primary_val_records):
+        raise RuntimeError("Primary validation contains a non-validation record")
+    if any(r.split != "val" for r in pseudo_val_records):
+        raise RuntimeError("Pseudo-validation contains a non-validation record")
+
+    return train_records, primary_val_records, pseudo_val_records
 
 
 # ---------------------------------------------------------------------------
 # Hardware Accelerator Verification
 # ---------------------------------------------------------------------------
-def detect_and_verify_accelerator(allow_cpu_smoke_test: bool = False) -> Dict:
+def detect_and_verify_accelerator(allow_cpu_smoke_test: bool = False, allow_cpu_training: bool = False) -> Dict:
     import tensorflow as tf
 
     gpus = tf.config.list_physical_devices("GPU")
@@ -370,12 +723,15 @@ def detect_and_verify_accelerator(allow_cpu_smoke_test: bool = False) -> Dict:
         print(f"[GPU VERIFIED] {info['gpu_model']} | VRAM={info.get('vram_total_mb')} MB | TF={info['tf_version']}")
     else:
         print(f"[NO GPU DETECTED] TensorFlow {info['tf_version']} sees 0 GPUs.")
-        if not allow_cpu_smoke_test:
+        if not (allow_cpu_smoke_test or allow_cpu_training):
             raise RuntimeError(
-                "No cloud GPU attached! Switch Google Colab runtime to Runtime -> Change runtime type -> T4 GPU. "
-                "Pass --allow-cpu-smoke-test ONLY for tiny 1-2 epoch smoke tests."
+                "No GPU detected. Use --allow-cpu-smoke-test for <=2-epoch smoke tests, "
+                "or --allow-cpu-training to explicitly permit full CPU training."
             )
-        print("[CPU SMOKE TEST MODE] Explicitly enabled — do NOT run full training on CPU.")
+        if allow_cpu_smoke_test:
+            print("[CPU SMOKE TEST MODE] Explicitly enabled; maximum 2 effective epochs.")
+        elif allow_cpu_training:
+            print("[CPU TRAINING MODE] Explicitly enabled; full CPU training may be slow.")
     return info
 
 
@@ -388,10 +744,16 @@ def build_cubeguide_multitask_model(
     alpha: float = 0.75,
     num_sticker_classes: int = 7,
     weights: Optional[str] = "imagenet",
+    include_preprocessing: bool = False,
+    freeze_backbone: bool = False,
+    freeze_backbone_bn: bool = True,
+    unfreeze_top_n_layers: int = 0,
 ):
     import tensorflow as tf
 
     inputs = tf.keras.Input(shape=(input_size, input_size, 3), name="rgb_uint8_input", dtype=tf.float32)
+    # Single external normalization layer [0..255] -> [-1..1].
+    # MobileNetV3Small MUST receive include_preprocessing=False to prevent double normalization!
     x = tf.keras.layers.Rescaling(scale=1.0 / 127.5, offset=-1.0, name="norm_minus1_1")(inputs)
     backbone = tf.keras.applications.MobileNetV3Small(
         input_tensor=x,
@@ -399,7 +761,22 @@ def build_cubeguide_multitask_model(
         include_top=False,
         weights=weights,
         minimalistic=False,
+        include_preprocessing=include_preprocessing,
     )
+    backbone.trainable = not freeze_backbone
+    if not freeze_backbone:
+        # Optional partial unfreezing of only the top N backbone layers + always keep
+        # backbone BatchNormalization frozen when freeze_backbone_bn=True so ImageNet
+        # running statistics are never destroyed during transfer fine-tuning.
+        if unfreeze_top_n_layers > 0:
+            cutoff = max(0, len(backbone.layers) - int(unfreeze_top_n_layers))
+            for idx_ly, ly in enumerate(backbone.layers):
+                if idx_ly < cutoff:
+                    ly.trainable = False
+        if freeze_backbone_bn:
+            for ly in backbone.layers:
+                if isinstance(ly, tf.keras.layers.BatchNormalization):
+                    ly.trainable = False
     feat = backbone.output  # ~ (B, 10, 10, C) for 320x320 input
     # Use 100% standard Keras built-in layers (safe for Keras 3 load_model() resume & strict TFLITE_BUILTINS_INT8):
     # Strided Conv2D preserves the 5x5 spatial grid directly into Flatten -> Dense without custom Lambda/AppendCoords layers.
@@ -438,6 +815,34 @@ def build_cubeguide_multitask_model(
     )
 
 
+def verify_model_preprocessing_contract(model, input_size: int = 320) -> Dict:
+    """Asserts exactly one normalization layer and verifies [-1, 1] backbone input range."""
+    import tensorflow as tf
+
+    norm_layers = [
+        ly.name for ly in model.layers
+        if isinstance(ly, tf.keras.layers.Rescaling) or "rescaling" in ly.name.lower() or "norm_minus1_1" in ly.name
+    ]
+    if norm_layers != ["norm_minus1_1"]:
+        raise RuntimeError(
+            f"Preprocessing contract violation: expected exactly ['norm_minus1_1'], found {norm_layers}. "
+            "Check include_preprocessing=False on MobileNetV3Small!"
+        )
+    probe = tf.constant(np.linspace(0.0, 255.0, input_size * input_size * 3, dtype=np.float32).reshape(1, input_size, input_size, 3))
+    norm_out = model.get_layer("norm_minus1_1")(probe).numpy()
+    n_min, n_max = float(norm_out.min()), float(norm_out.max())
+    if not (-1.01 <= n_min <= -0.95 and 0.95 <= n_max <= 1.01):
+        raise RuntimeError(f"Unexpected normalized backbone input range: [{n_min:.4f}, {n_max:.4f}]")
+    trainable_params = int(sum(int(np.prod(v.shape)) for v in model.trainable_variables))
+    non_trainable_params = int(sum(int(np.prod(v.shape)) for v in model.non_trainable_variables))
+    return {
+        "normalization_layers": norm_layers,
+        "backbone_input_range": [round(n_min, 5), round(n_max, 5)],
+        "trainable_params": trainable_params,
+        "non_trainable_params": non_trainable_params,
+    }
+
+
 def extract_android_inference_model(multitask_model):
     """Extracts the single-output [1, 4, 11] graph matching NeuralFaceKeypointDetector.kt."""
     import tensorflow as tf
@@ -469,6 +874,8 @@ def build_fp32_inference_model_from_multitask(
         alpha=alpha,
         num_sticker_classes=num_sticker_classes,
         weights=None,
+        include_preprocessing=False,
+        freeze_backbone=False,
     )
     src_layers = {layer.name: layer for layer in multitask_model.layers}
     copied = 0
@@ -495,8 +902,69 @@ def build_fp32_inference_model_from_multitask(
 
 
 # ---------------------------------------------------------------------------
-# Realistic Data Augmentation (Geometry-Safe)
+# Deterministic Corner Ordering, Slot Matching & Augmentation (Geometry-Safe)
 # ---------------------------------------------------------------------------
+def order_face_corners_cw_tl_norm(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """
+    Canonical clockwise corner ordering starting from normalized [0,1] top-left vertex.
+    Used uniformly across unflipped targets, flipped targets, and validation so non-square
+    aspect ratios never induce a 90-degree cyclic index jump between augmented & clean views.
+    """
+    mx = sum(p[0] for p in pts) / 4.0
+    my = sum(p[1] for p in pts) / 4.0
+    pts_cw = sorted(pts, key=lambda p: math.atan2(p[1] - my, p[0] - mx))
+    tl = min(range(4), key=lambda i: (pts_cw[i][0] + pts_cw[i][1], pts_cw[i][1], pts_cw[i][0]))
+    return pts_cw[tl:] + pts_cw[:tl]
+
+
+def sort_faces_deterministically(faces: List[FaceAnnotation], max_faces: int) -> List[FaceAnnotation]:
+    """
+    Sorts visible faces by canonical normalized top-left corner, breaking shared-vertex ties
+    uniquely by face centroid (cy, cx). Reused identically by target encoding AND validation!
+    """
+    normed: List[FaceAnnotation] = []
+    for fa in faces:
+        if len(fa.corners_norm) != 4:
+            continue
+        pts_cw = order_face_corners_cw_tl_norm(fa.corners_norm)
+        normed.append(
+            FaceAnnotation(
+                pts_cw,
+                fa.occlusion_score,
+                fa.center_color,
+                fa.stickers_9,
+                fa.has_occlusion_label,
+                fa.has_landmark_confidence_label,
+            )
+        )
+
+    def _sort_key(fa: FaceAnnotation) -> Tuple[float, float, float, float]:
+        cy = sum(p[1] for p in fa.corners_norm) / 4.0
+        cx = sum(p[0] for p in fa.corners_norm) / 4.0
+        return (fa.corners_norm[0][1], fa.corners_norm[0][0], cy, cx)
+
+    return sorted(normed, key=_sort_key)[:max_faces]
+
+
+def match_validation_face_slots(
+    pred_slots: np.ndarray,
+    gt_faces: List[FaceAnnotation],
+    max_faces: int = 4,
+) -> List[float]:
+    """
+    Matches each ground-truth face to its deterministic target slot index `s`
+    (identical to `encode_batch_targets_with_masks`) rather than selecting the same
+    highest-confidence prediction slot for every face.
+    """
+    sorted_gt = sort_faces_deterministically(gt_faces, max_faces=max_faces)
+    nmes: List[float] = []
+    for s, gt_f in enumerate(sorted_gt):
+        slot = pred_slots[s]
+        pts = [(float(slot[3 + 2 * k]), float(slot[4 + 2 * k])) for k in range(4)]
+        nmes.append(compute_corner_nme(pts, gt_f.corners_norm))
+    return nmes
+
+
 def augment_image_and_targets(
     img_arr: np.ndarray,
     faces: List[FaceAnnotation],
@@ -543,9 +1011,11 @@ def augment_image_and_targets(
         g = np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2) / (2.0 * rad * rad))[..., None]
         arr += g * rng.uniform(70.0, 145.0)
 
-    # Horizontal flip (flips normalized x -> 1-x and reorders CW corners cleanly)
+    # Horizontal flip (flips normalized x -> 1-x, reorders CW TL corners cleanly,
+    # and masks stickers_9 so mirrored color grids never corrupt auxiliary sticker_logits!)
     out_faces = faces
     out_bbox = cube_bbox
+    mask_stickers_on_flip = bool(aug_cfg.get("mask_stickers_on_horizontal_flip", True))
     if rng.random() < 0.5:
         arr = arr[:, ::-1, :]
         if out_bbox is not None:
@@ -554,14 +1024,32 @@ def augment_image_and_targets(
         flipped_faces = []
         for fa in out_faces:
             pts = [(1.0 - x, y) for (x, y) in fa.corners_norm]
-            # Re-order clockwise starting at top-left after horizontal mirror
-            mx = sum(p[0] for p in pts) / 4.0
-            my = sum(p[1] for p in pts) / 4.0
-            pts_cw = sorted(pts, key=lambda p: math.atan2(p[1] - my, p[0] - mx))
-            tl = min(range(4), key=lambda i: pts_cw[i][0] + pts_cw[i][1])
-            pts_cw = pts_cw[tl:] + pts_cw[:tl]
-            flipped_faces.append(FaceAnnotation(pts_cw, fa.occlusion_score, fa.center_color, fa.stickers_9))
+            pts_cw = order_face_corners_cw_tl_norm(pts)
+            stk = [] if mask_stickers_on_flip else fa.stickers_9
+            flipped_faces.append(
+                FaceAnnotation(
+                    pts_cw,
+                    fa.occlusion_score,
+                    fa.center_color,
+                    stk,
+                    fa.has_occlusion_label,
+                    fa.has_landmark_confidence_label,
+                )
+            )
         out_faces = flipped_faces
+    else:
+        # Normalize unflipped faces to the exact same [0,1] TL convention as flipped faces
+        out_faces = [
+            FaceAnnotation(
+                order_face_corners_cw_tl_norm(fa.corners_norm),
+                fa.occlusion_score,
+                fa.center_color,
+                fa.stickers_9,
+                fa.has_occlusion_label,
+                fa.has_landmark_confidence_label,
+            )
+            for fa in out_faces
+        ]
 
     return np.clip(arr, 0.0, 255.0).astype(np.float32), out_faces, out_bbox
 
@@ -605,7 +1093,8 @@ def encode_batch_targets_with_masks(
 ):
     """
     Returns independent supervision masks so missing labels NEVER act as negatives:
-      (y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers, w_sample, m_cube_cls, m_face_cls)
+      (y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers,
+       w_sample, m_cube_cls, m_face_cls, m_occlusion, m_landmark_confidence)
     """
     bs = len(batch)
     y_faces = np.zeros((bs, max_faces, 11), dtype=np.float32)
@@ -617,6 +1106,8 @@ def encode_batch_targets_with_masks(
     w_sample = np.zeros((bs,), dtype=np.float32)
     m_cube_cls = np.zeros((bs,), dtype=np.float32)
     m_face_cls = np.zeros((bs,), dtype=np.float32)
+    m_occlusion = np.zeros((bs, max_faces), dtype=np.float32)
+    m_landmark_confidence = np.zeros((bs, max_faces), dtype=np.float32)
 
     for i, rec in enumerate(batch):
         w_sample[i] = _resolve_sample_weight(rec, cfg)
@@ -634,14 +1125,18 @@ def encode_batch_targets_with_masks(
             m_cube_cls[i] = 1.0
             m_bbox[i] = 1.0
 
-        # Order visible faces by top-left corner for deterministic slot assignment
-        sorted_faces = sorted(rec.faces, key=lambda fa: (fa.corners_norm[0][1], fa.corners_norm[0][0]))[:max_faces]
+        # Deterministic canonical TL + centroid-tie-broken face slot ordering (shared with validation)
+        sorted_faces = sort_faces_deterministically(rec.faces, max_faces=max_faces)
         if rec.has_face_corners and sorted_faces:
             m_face_cls[i] = 1.0
             for s, fa in enumerate(sorted_faces):
                 y_faces[i, s, 0] = 1.0
-                y_faces[i, s, 1] = float(np.clip(fa.occlusion_score, 0.0, 1.0))
-                y_faces[i, s, 2] = 1.0 - float(np.clip(fa.occlusion_score, 0.0, 0.6))
+                if fa.has_occlusion_label:
+                    y_faces[i, s, 1] = float(np.clip(fa.occlusion_score, 0.0, 1.0))
+                    m_occlusion[i, s] = 1.0
+                if fa.has_landmark_confidence_label:
+                    y_faces[i, s, 2] = 1.0 - float(np.clip(fa.occlusion_score, 0.0, 0.6))
+                    m_landmark_confidence[i, s] = 1.0
                 for k, (px, py) in enumerate(fa.corners_norm):
                     y_faces[i, s, 3 + 2 * k] = float(np.clip(px, 0.0, 1.0))
                     y_faces[i, s, 4 + 2 * k] = float(np.clip(py, 0.0, 1.0))
@@ -651,7 +1146,19 @@ def encode_batch_targets_with_masks(
                         y_stickers[i, s, t_idx] = STICKER_COLOR_TO_ID.get(col_name.lower(), num_sticker_classes - 1)
                     m_stickers[i, s] = 1.0
 
-    return y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers, w_sample, m_cube_cls, m_face_cls
+    return (
+        y_faces,
+        m_corners,
+        y_bbox,
+        m_bbox,
+        y_stickers,
+        m_stickers,
+        w_sample,
+        m_cube_cls,
+        m_face_cls,
+        m_occlusion,
+        m_landmark_confidence,
+    )
 
 
 def encode_batch_targets(batch: List[SampleRecord], max_faces: int, num_sticker_classes: int):
@@ -667,7 +1174,22 @@ def compute_masked_losses_np(
     lw: Dict[str, float],
 ) -> Dict[str, float]:
     """Pure-NumPy mirror of TensorFlow compute_loss for deterministic unit-testing without TF."""
-    y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers, w_sample, m_cube_cls, m_face_cls = targets
+    if len(targets) == 9:
+        # Compatibility with callers holding the previous target tuple.
+        (
+            y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers,
+            w_sample, m_cube_cls, m_face_cls,
+        ) = targets
+        m_occlusion = m_corners
+        m_landmark_confidence = m_corners
+    elif len(targets) == 11:
+        (
+            y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers,
+            w_sample, m_cube_cls, m_face_cls, m_occlusion,
+            m_landmark_confidence,
+        ) = targets
+    else:
+        raise ValueError(f"Expected 9 or 11 target arrays, received {len(targets)}")
     eps = 1e-6
     pf = np.clip(p_faces.astype(np.float32), eps, 1.0 - eps)
     pb = np.clip(p_bbox.astype(np.float32), eps, 1.0 - eps)
@@ -679,9 +1201,18 @@ def compute_masked_losses_np(
     corner_err = np.mean(np.where(diff < 0.05, 0.5 * diff * diff / 0.05, diff - 0.025), axis=-1)
     l_corners = float(np.sum(corner_err * m_corners * w_sample[:, None]) / max(float(np.sum(m_corners * w_sample[:, None])), eps))
 
-    l_occ = float(np.sum(np.square(pf[:, :, 1] - y_faces[:, :, 1]) * m_corners) / max(float(np.sum(m_corners)), eps))
-    bce_lm = -(y_faces[:, :, 2] * np.log(pf[:, :, 2]) + (1.0 - y_faces[:, :, 2]) * np.log(1.0 - pf[:, :, 2]))
-    l_lm = float(np.sum(bce_lm * m_corners) / max(float(np.sum(m_corners)), eps))
+    l_occ = float(
+        np.sum(np.square(pf[:, :, 1] - y_faces[:, :, 1]) * m_occlusion)
+        / max(float(np.sum(m_occlusion)), eps)
+    )
+    bce_lm = -(
+        y_faces[:, :, 2] * np.log(pf[:, :, 2])
+        + (1.0 - y_faces[:, :, 2]) * np.log(1.0 - pf[:, :, 2])
+    )
+    l_lm = float(
+        np.sum(bce_lm * m_landmark_confidence)
+        / max(float(np.sum(m_landmark_confidence)), eps)
+    )
 
     bce_cube = -(y_bbox[:, 0] * np.log(pb[:, 0]) + (1.0 - y_bbox[:, 0]) * np.log(1.0 - pb[:, 0]))
     l_cube_cls = float(np.sum(bce_cube * m_cube_cls * w_sample) / max(float(np.sum(m_cube_cls * w_sample)), eps))
@@ -704,6 +1235,8 @@ def compute_masked_losses_np(
     return {
         "face_presence_bce": l_face_cls,
         "face_corner_wing": l_corners,
+        "face_occlusion_mse": l_occ,
+        "face_landmark_conf_bce": l_lm,
         "cube_presence_bce": l_cube_cls,
         "cube_bbox_l1": l_cube_box,
         "sticker_ce": l_stk,
@@ -808,7 +1341,94 @@ def load_resized_rgb(path: pathlib.Path, input_size: int) -> np.ndarray:
         return np.asarray(im.convert("RGB").resize((input_size, input_size), Image.BILINEAR), dtype=np.float32)
 
 
-def _compute_loss_components_tf(preds, y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers, w_sample, m_cube_cls, m_face_cls, lw):
+class OptimizerUpdateTracker:
+    """Tracks attempted batches vs actual AdamW iteration advances (LossScaleOptimizer safe)."""
+
+    def __init__(self) -> None:
+        self.attempted_batches = 0
+        self.applied_updates = 0
+        self.skipped_updates = 0
+        self.non_finite_grad_batches = 0
+        self.loss_scale_changes = 0
+        self.grad_norms: List[float] = []
+        self.loss_scale_history: List[float] = []
+
+    def record_step(
+        self,
+        *,
+        opt_it_before: int,
+        opt_it_after: int,
+        loss_scale_before: Optional[float],
+        loss_scale_after: Optional[float],
+        grad_norm: float,
+        grads_finite: bool,
+    ) -> bool:
+        self.attempted_batches += 1
+        applied = opt_it_after > opt_it_before
+        if applied:
+            self.applied_updates += 1
+        else:
+            self.skipped_updates += 1
+        if not grads_finite or not math.isfinite(grad_norm):
+            self.non_finite_grad_batches += 1
+        else:
+            self.grad_norms.append(float(grad_norm))
+        if loss_scale_before is not None and loss_scale_after is not None:
+            if not self.loss_scale_history:
+                self.loss_scale_history.append(float(loss_scale_before))
+            if float(loss_scale_after) != float(loss_scale_before):
+                self.loss_scale_changes += 1
+                self.loss_scale_history.append(float(loss_scale_after))
+        return applied
+
+    def summary(self) -> Dict:
+        return {
+            "attempted_batches": self.attempted_batches,
+            "applied_updates": self.applied_updates,
+            "skipped_updates": self.skipped_updates,
+            "non_finite_grad_batches": self.non_finite_grad_batches,
+            "loss_scale_changes": self.loss_scale_changes,
+            "loss_scale_history": self.loss_scale_history,
+            "grad_norm_min": round(float(min(self.grad_norms)), 5) if self.grad_norms else None,
+            "grad_norm_mean": round(float(np.mean(self.grad_norms)), 5) if self.grad_norms else None,
+            "grad_norm_max": round(float(max(self.grad_norms)), 5) if self.grad_norms else None,
+        }
+
+
+def validate_resume_compatibility(saved_state: Dict, current_cfg: Dict) -> None:
+    """Refuses to resume Experiment 1 (double-normalized) checkpoints inside Experiment 2."""
+    prev_cfg = saved_state.get("config") or {}
+    prev_exp = prev_cfg.get("experiment_name")
+    cur_exp = current_cfg.get("experiment_name")
+    prev_pp = prev_cfg.get("include_preprocessing", True)  # legacy Exp 1 defaulted to True
+    cur_pp = current_cfg.get("include_preprocessing", False)
+    if prev_exp != cur_exp:
+        raise RuntimeError(
+            f"Experiment mismatch on resume: checkpoint belongs to '{prev_exp}', "
+            f"current config is '{cur_exp}'. Refusing to mix experiments!"
+        )
+    if bool(prev_pp) != bool(cur_pp):
+        raise RuntimeError(
+            f"Preprocessing contract mismatch on resume: checkpoint include_preprocessing={prev_pp}, "
+            f"current config include_preprocessing={cur_pp}. Start fresh from ImageNet weights!"
+        )
+
+
+def _compute_loss_components_tf(
+    preds,
+    y_faces,
+    m_corners,
+    y_bbox,
+    m_bbox,
+    y_stickers,
+    m_stickers,
+    w_sample,
+    m_cube_cls,
+    m_face_cls,
+    m_occlusion,
+    m_landmark_confidence,
+    lw,
+):
     import tensorflow as tf
 
     p_faces = tf.cast(preds["face_keypoint_slots"], tf.float32)
@@ -823,8 +1443,20 @@ def _compute_loss_components_tf(preds, y_faces, m_corners, y_bbox, m_bbox, y_sti
     corner_err = tf.reduce_mean(tf.where(diff < 0.05, 0.5 * diff * diff / 0.05, diff - 0.025), axis=-1)
     l_corners = tf.reduce_sum(corner_err * m_corners * w_sample[:, None]) / (tf.reduce_sum(m_corners * w_sample[:, None]) + 1e-6)
 
-    l_occ = tf.reduce_sum(tf.square(p_faces[:, :, 1] - y_faces[:, :, 1]) * m_corners) / (tf.reduce_sum(m_corners) + 1e-6)
-    l_lm = tf.reduce_sum(tf.keras.backend.binary_crossentropy(y_faces[:, :, 2], p_faces[:, :, 2]) * m_corners) / (tf.reduce_sum(m_corners) + 1e-6)
+    l_occ = (
+        tf.reduce_sum(
+            tf.square(p_faces[:, :, 1] - y_faces[:, :, 1]) * m_occlusion
+        )
+        / (tf.reduce_sum(m_occlusion) + 1e-6)
+    )
+    l_lm = (
+        tf.reduce_sum(
+            tf.keras.backend.binary_crossentropy(
+                y_faces[:, :, 2], p_faces[:, :, 2]
+            ) * m_landmark_confidence
+        )
+        / (tf.reduce_sum(m_landmark_confidence) + 1e-6)
+    )
 
     bce_cube = tf.keras.backend.binary_crossentropy(y_bbox[:, 0], p_bbox[:, 0])
     l_cube_cls = tf.reduce_sum(bce_cube * m_cube_cls * w_sample) / (tf.reduce_sum(m_cube_cls * w_sample) + 1e-6)
@@ -840,7 +1472,18 @@ def _compute_loss_components_tf(preds, y_faces, m_corners, y_bbox, m_bbox, y_sti
         + lw["face_landmark_conf_bce"] * l_lm
     )
     aux_loss = lw["cube_presence_bce"] * l_cube_cls + lw["cube_bbox_l1"] * l_cube_box + lw["sticker_ce"] * l_stk
-    return face_loss, aux_loss, face_loss + aux_loss
+    return {
+        "face_presence_bce": l_face_cls,
+        "face_corner_wing": l_corners,
+        "face_occlusion_mse": l_occ,
+        "face_landmark_conf_bce": l_lm,
+        "cube_presence_bce": l_cube_cls,
+        "cube_bbox_l1": l_cube_box,
+        "sticker_ce": l_stk,
+        "face_loss": face_loss,
+        "aux_loss": aux_loss,
+        "total_loss": face_loss + aux_loss,
+    }
 
 
 def _serialize_rng_state(rng: random.Random, np_rng: np.random.Generator) -> Dict:
@@ -861,29 +1504,107 @@ def _restore_rng_state(rng: random.Random, np_rng: np.random.Generator, st: Dict
         np_rng.bit_generator.state = json.loads(st["np_rng"])
 
 
+def _extract_loss_scale(optimizer, use_fp16: bool) -> Optional[float]:
+    if not use_fp16:
+        return None
+    ls = getattr(optimizer, "loss_scale", None)
+    if ls is None:
+        return None
+    try:
+        return float(ls.numpy()) if hasattr(ls, "numpy") else float(ls)
+    except Exception:
+        return None
+
+
+def _compute_grad_norm_and_finiteness(grads):
+    import tensorflow as tf
+
+    valid = [g for g in grads if g is not None]
+    if not valid:
+        return 0.0, False
+    all_finite = bool(all(bool(tf.reduce_all(tf.math.is_finite(g)).numpy()) for g in valid))
+    norm_val = float(tf.linalg.global_norm(valid).numpy()) if all_finite else float("inf")
+    return norm_val, all_finite
+
+
+def run_preflight_diagnostics(args: argparse.Namespace) -> int:
+    """Runs 1 forward + backward pass verifying single normalization, contracts, finite losses/grads, and 1 update."""
+    import tensorflow as tf
+
+    cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    accel = detect_and_verify_accelerator(allow_cpu_smoke_test=args.allow_cpu_smoke_test)
+    use_fp16 = bool(cfg.get("use_mixed_precision_on_gpu", True) and accel["gpu_count"] > 0)
+    if use_fp16:
+        tf.keras.mixed_precision.set_global_policy("mixed_float16")
+    input_size, max_faces, num_stk = int(cfg["input_size"]), int(cfg["max_faces"]), int(cfg["num_sticker_classes"])
+    include_pp = bool(cfg.get("include_preprocessing", False))
+    freeze_bb = bool(cfg.get("freeze_backbone", True))
+    model = build_cubeguide_multitask_model(
+        input_size, max_faces, float(cfg["alpha"]), num_stk,
+        weights="imagenet", include_preprocessing=include_pp, freeze_backbone=freeze_bb,
+    )
+    pp_info = verify_model_preprocessing_contract(model, input_size)
+    recs = [r for r in load_manifest_jsonl(args.manifest, args.face_corner_candidates) if r.split == "train" and r.has_face_corners][:4]
+    bx = np.stack([load_resized_rgb(args.dataset_root / r.image_path, input_size) for r in recs], axis=0)
+    targets = encode_batch_targets_with_masks(recs, max_faces, num_stk, cfg)
+    base_opt = tf.keras.optimizers.AdamW(learning_rate=float(cfg["initial_learning_rate"]), weight_decay=float(cfg["weight_decay"]))
+    opt = tf.keras.mixed_precision.LossScaleOptimizer(base_opt) if use_fp16 else base_opt
+    ls_before = _extract_loss_scale(opt, use_fp16)
+    it_before = int(base_opt.iterations.numpy())
+    with tf.GradientTape() as tape:
+        preds = model(bx, training=True)
+        lc = _compute_loss_components_tf(preds, *targets, cfg["loss_weights"])
+        opt_loss = opt.get_scaled_loss(lc["total_loss"]) if use_fp16 else lc["total_loss"]
+    grads = tape.gradient(opt_loss, model.trainable_variables)
+    if use_fp16:
+        grads = opt.get_unscaled_gradients(grads)
+    grad_norm, grads_finite = _compute_grad_norm_and_finiteness(grads)
+    opt.apply_gradients(zip(grads, model.trainable_variables))
+    it_after = int(base_opt.iterations.numpy())
+    ls_after = _extract_loss_scale(opt, use_fp16)
+    report = {
+        "experiment_name": cfg.get("experiment_name"),
+        "accelerator": accel,
+        "preprocessing": pp_info,
+        "output_shapes": {k: list(v.shape) for k, v in preds.items()},
+        "loss_components": {k: round(float(v.numpy()), 6) for k, v in lc.items()},
+        "grad_norm": round(grad_norm, 6) if math.isfinite(grad_norm) else "non_finite",
+        "grads_finite": grads_finite,
+        "base_opt_iterations_before_after": [it_before, it_after],
+        "update_applied": it_after > it_before,
+        "loss_scale_before_after": [ls_before, ls_after],
+    }
+    print(json.dumps(report, indent=2))
+    if not grads_finite or not all(math.isfinite(float(v.numpy())) for v in lc.values()) or it_after <= it_before:
+        raise RuntimeError("Preflight diagnostic failed — see JSON output above!")
+    return 0
+
+
 def run_resume_smoke_test(args: argparse.Namespace) -> int:
     """Runs a tiny 2-step checkpoint save/restore smoke test verifying optimizer iterations recover."""
     import tensorflow as tf
 
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
     input_size, max_faces, num_stk = int(cfg["input_size"]), int(cfg["max_faces"]), int(cfg["num_sticker_classes"])
+    include_pp = bool(cfg.get("include_preprocessing", False))
+    freeze_bb = bool(cfg.get("freeze_backbone", True))
     lw = cfg["loss_weights"]
     ckpt_dir = args.checkpoint_dir / "tf_ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    m1 = build_cubeguide_multitask_model(input_size, max_faces, float(cfg["alpha"]), num_stk, weights=None)
+    m1 = build_cubeguide_multitask_model(input_size, max_faces, float(cfg["alpha"]), num_stk, weights=None, include_preprocessing=include_pp, freeze_backbone=freeze_bb)
     opt1 = tf.keras.optimizers.AdamW(learning_rate=float(cfg["initial_learning_rate"]), weight_decay=float(cfg["weight_decay"]))
     ep1 = tf.Variable(0, dtype=tf.int64)
     step1 = tf.Variable(0, dtype=tf.int64)
     ck1 = tf.train.Checkpoint(model=m1, optimizer=opt1, epoch=ep1, global_step=step1)
     mgr1 = tf.train.CheckpointManager(ck1, str(ckpt_dir), max_to_keep=1)
 
-    recs = [r for r in load_manifest_jsonl(args.manifest) if r.split == "train" and r.has_face_corners][:2]
+    recs = [r for r in load_manifest_jsonl(args.manifest, args.face_corner_candidates) if r.split == "train" and r.has_face_corners][:2]
     bx = np.stack([load_resized_rgb(args.dataset_root / r.image_path, input_size) for r in recs], axis=0)
     targets = encode_batch_targets_with_masks(recs, max_faces, num_stk, cfg)
     for _ in range(2):
         with tf.GradientTape() as tape:
-            _, _, loss = _compute_loss_components_tf(m1(bx, training=True), *targets, lw)
+            loss = _compute_loss_components_tf(m1(bx, training=True), *targets, lw)["total_loss"]
         grads = tape.gradient(loss, m1.trainable_variables)
         opt1.apply_gradients(zip(grads, m1.trainable_variables))
         step1.assign_add(1)
@@ -893,7 +1614,7 @@ def run_resume_smoke_test(args: argparse.Namespace) -> int:
     if it_before != 2:
         raise RuntimeError(f"Expected 2 optimizer iterations before save, got {it_before}")
 
-    m2 = build_cubeguide_multitask_model(input_size, max_faces, float(cfg["alpha"]), num_stk, weights=None)
+    m2 = build_cubeguide_multitask_model(input_size, max_faces, float(cfg["alpha"]), num_stk, weights=None, include_preprocessing=include_pp, freeze_backbone=freeze_bb)
     opt2 = tf.keras.optimizers.AdamW(learning_rate=float(cfg["initial_learning_rate"]), weight_decay=float(cfg["weight_decay"]))
     ep2 = tf.Variable(0, dtype=tf.int64)
     step2 = tf.Variable(0, dtype=tf.int64)
@@ -905,7 +1626,7 @@ def run_resume_smoke_test(args: argparse.Namespace) -> int:
         )
     # Run 1 resumed step
     with tf.GradientTape() as tape:
-        _, _, loss2 = _compute_loss_components_tf(m2(bx, training=True), *targets, lw)
+        loss2 = _compute_loss_components_tf(m2(bx, training=True), *targets, lw)["total_loss"]
     opt2.apply_gradients(zip(tape.gradient(loss2, m2.trainable_variables), m2.trainable_variables))
     step2.assign_add(1)
     if int(opt2.iterations.numpy()) != 3:
@@ -918,15 +1639,30 @@ def run_training(args: argparse.Namespace) -> int:
     import tensorflow as tf
 
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    validation_metric_version = int(cfg.get("validation_metric_version", 2))
+
+    if validation_metric_version >= 3 and args.face_corner_candidates is None:
+        raise RuntimeError(
+            "Validation metric version 3 requires --face-corner-candidates. "
+            "Refusing to train or resume with a different annotation dataset."
+        )
+
     seed = int(cfg["seed"])
     random.seed(seed)
     np.random.seed(seed)
     tf.random.set_seed(seed)
 
-    accel = detect_and_verify_accelerator(allow_cpu_smoke_test=args.allow_cpu_smoke_test)
-    if args.allow_cpu_smoke_test and accel["gpu_count"] == 0 and args.epochs > 2:
+    total_epochs = int(args.epochs or cfg["epochs"])
+    if total_epochs < 1:
+        raise ValueError(f"Training epochs must be >= 1; got {total_epochs}.")
+
+    accel = detect_and_verify_accelerator(
+        allow_cpu_smoke_test=args.allow_cpu_smoke_test,
+        allow_cpu_training=args.allow_cpu_training,
+    )
+    if args.allow_cpu_smoke_test and accel["gpu_count"] == 0 and total_epochs > 2:
         print("[GUARD] Capping CPU smoke-test epochs to 2.")
-        args.epochs = 2
+        total_epochs = 2
 
     use_fp16 = bool(cfg.get("use_mixed_precision_on_gpu", True) and accel["gpu_count"] > 0)
     if use_fp16:
@@ -936,29 +1672,201 @@ def run_training(args: argparse.Namespace) -> int:
     summary = verify_dataset_completeness(args.manifest, args.dataset_root)
     print(f"[PREFLIGHT OK] {summary}")
 
-    records = load_manifest_jsonl(args.manifest)
-    train_recs = [r for r in records if r.split == "train"]
-    val_recs = [r for r in records if r.split == "val" and r.supervision_status != "unlabeled_unknown"]
-    print(f"Loaded manifest: train_total={len(train_recs)} | val_supervised={len(val_recs)}")
+    base_records = load_manifest_jsonl(args.manifest)
+    records = (
+        load_manifest_jsonl(args.manifest, args.face_corner_candidates)
+        if args.face_corner_candidates is not None
+        else base_records
+    )
+    candidate_paths_by_split = load_face_corner_candidate_paths(
+        args.face_corner_candidates
+    )
+    candidate_paths = (
+        candidate_paths_by_split["train"] | candidate_paths_by_split["val"]
+    )
+
+    train_recs, val_recs, pseudo_val_recs = (
+        partition_training_validation_records(
+            base_records, records, candidate_paths
+        )
+    )
+
+    dataset_contract = {
+        "manifest_sha256": hashlib.sha256(args.manifest.read_bytes()).hexdigest(),
+        "face_corner_candidates_sha256": (
+            hashlib.sha256(args.face_corner_candidates.read_bytes()).hexdigest()
+            if args.face_corner_candidates is not None else None
+        ),
+        "candidate_train_records": len(candidate_paths_by_split["train"]),
+        "candidate_val_records": len(candidate_paths_by_split["val"]),
+    }
+
+    print(
+        f"Loaded manifest: train_total={len(train_recs)} "
+        f"| val_primary={len(val_recs)} "
+        f"| val_pseudo={len(pseudo_val_recs)} "
+        f"| candidate_train={len(candidate_paths_by_split['train'])} "
+        f"| candidate_val={len(candidate_paths_by_split['val'])}"
+    )
     if not train_recs or not val_recs:
-        print("Empty train or supervised val split!", file=sys.stderr)
+        print("Empty train or primary validation split!", file=sys.stderr)
         return 2
+
+    if args.face_corner_candidates is not None:
+        if len(candidate_paths_by_split["train"]) != 79:
+            raise RuntimeError("Expected exactly 79 training candidates")
+        if len(candidate_paths_by_split["val"]) != 19:
+            raise RuntimeError("Expected exactly 19 pseudo-validation candidates")
+        if len(pseudo_val_recs) != 19:
+            raise RuntimeError("Pseudo-validation partition does not contain 19 records")
+
+    candidate_train_paths = candidate_paths_by_split["train"]
 
     input_size = int(cfg["input_size"])
     max_faces = int(cfg["max_faces"])
     num_stk = int(cfg["num_sticker_classes"])
     batch_size = int(args.batch_size or cfg["batch_size"])
-    total_epochs = int(args.epochs or cfg["epochs"])
     lw = cfg["loss_weights"]
 
     ckpt_dir: pathlib.Path = args.checkpoint_dir
+
+    if validation_metric_version >= 3:
+        state_file = ckpt_dir / "training_state.json"
+        best_model_file = ckpt_dir / "best_model.keras"
+        tf_checkpoint_index = ckpt_dir / "tf_ckpt"
+
+        has_native_checkpoint = (
+            tf_checkpoint_index.is_dir()
+            and any(tf_checkpoint_index.glob("ckpt-*.index"))
+        )
+        has_saved_model = best_model_file.is_file()
+        has_resume_state = state_file.is_file() and (
+            has_native_checkpoint or has_saved_model
+        )
+
+        if args.fresh and args.warm_start_model is None:
+            raise RuntimeError(
+                "Version-3 initialization requires --warm-start-model. "
+                "A fresh ImageNet initialization is not permitted for this experiment."
+            )
+
+        if args.warm_start_model is None and not has_resume_state:
+            raise RuntimeError(
+                "No valid version-3 resume checkpoint was found. "
+                "The first run must use --fresh --warm-start-model with "
+                "the original Experiment 2 best_model.keras."
+            )
+
+    if args.warm_start_model is not None:
+        if not args.fresh:
+            raise RuntimeError("--warm-start-model requires --fresh for initialization")
+        if ckpt_dir.exists() and any(ckpt_dir.iterdir()):
+            raise RuntimeError(
+                f"Warm-start requires an empty checkpoint directory: {ckpt_dir}"
+            )
+        if not args.warm_start_model.is_file():
+            raise FileNotFoundError(args.warm_start_model)
+
+    include_pp = bool(cfg.get("include_preprocessing", False))
+    freeze_bb = bool(cfg.get("freeze_backbone", True))
+    freeze_bb_bn = bool(cfg.get("freeze_backbone_bn", True))
+    unfreeze_top_n = int(cfg.get("unfreeze_top_n_layers", 0))
+    warm_start_info = None
+
+    model = build_cubeguide_multitask_model(
+        input_size=input_size,
+        max_faces=max_faces,
+        alpha=float(cfg["alpha"]),
+        num_sticker_classes=num_stk,
+        weights=None if args.warm_start_model is not None else "imagenet",
+        include_preprocessing=include_pp,
+        freeze_backbone=freeze_bb,
+        freeze_backbone_bn=freeze_bb_bn,
+        unfreeze_top_n_layers=unfreeze_top_n,
+    )
+
+    if args.warm_start_model is not None:
+        source_model_hash = hashlib.sha256(
+            args.warm_start_model.read_bytes()
+        ).hexdigest()
+
+        source_model = tf.keras.models.load_model(
+            args.warm_start_model,
+            compile=False,
+            safe_mode=True,
+        )
+
+        if source_model.input_shape != model.input_shape:
+            raise RuntimeError(
+                f"Warm-start input shape mismatch: "
+                f"{source_model.input_shape} vs {model.input_shape}"
+            )
+        if list(source_model.output_names) != list(model.output_names):
+            raise RuntimeError(
+                f"Warm-start output contract mismatch: "
+                f"{source_model.output_names} vs {model.output_names}"
+            )
+
+        verify_model_preprocessing_contract(source_model, input_size)
+
+        source_weights = source_model.get_weights()
+        target_weights = model.get_weights()
+
+        if len(source_weights) != len(target_weights):
+            raise RuntimeError(
+                f"Warm-start weight count mismatch: "
+                f"{len(source_weights)} vs {len(target_weights)}"
+            )
+
+        for index, (source_weight, target_weight) in enumerate(
+            zip(source_weights, target_weights)
+        ):
+            if source_weight.shape != target_weight.shape:
+                raise RuntimeError(
+                    f"Warm-start weight shape mismatch at array {index}: "
+                    f"{source_weight.shape} vs {target_weight.shape}"
+                )
+
+        model.set_weights(source_weights)
+
+        for index, (source_weight, copied_weight) in enumerate(
+            zip(source_weights, model.get_weights())
+        ):
+            if not np.array_equal(source_weight, copied_weight):
+                raise RuntimeError(
+                    f"Warm-start weight transfer mismatch at array {index}"
+                )
+
+        warm_start_info = {
+            "method": "keras_model_weights_only",
+            "source_model": str(args.warm_start_model.resolve()),
+            "source_model_sha256": source_model_hash,
+            "optimizer_state_restored": False,
+            "source_optimizer_loaded": False,
+            "weight_arrays_transferred": len(source_weights),
+        }
+
+        print(
+            f"[WARM START OK] transferred {len(source_weights)} weight arrays "
+            f"| optimizer state restored=False "
+            f"| source_sha256={source_model_hash}"
+        )
+        del source_model
+
+    pp_info = verify_model_preprocessing_contract(model, input_size)
+    print(
+        f"[MODEL CONTRACT OK] exp={cfg.get('experiment_name')} "
+        f"| include_preprocessing={include_pp} "
+        f"| freeze_backbone={freeze_bb} | {pp_info}"
+    )
+
     tf_ckpt_dir = ckpt_dir / "tf_ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     tf_ckpt_dir.mkdir(parents=True, exist_ok=True)
     best_path = ckpt_dir / "best_model.keras"
     state_path = ckpt_dir / "training_state.json"
+    diag_path = ckpt_dir / "diagnostics_report.json"
 
-    model = build_cubeguide_multitask_model(input_size=input_size, max_faces=max_faces, alpha=float(cfg["alpha"]), num_sticker_classes=num_stk)
     base_opt = tf.keras.optimizers.AdamW(learning_rate=float(cfg["initial_learning_rate"]), weight_decay=float(cfg["weight_decay"]))
     optimizer = tf.keras.mixed_precision.LossScaleOptimizer(base_opt) if use_fp16 else base_opt
 
@@ -976,20 +1884,49 @@ def run_training(args: argparse.Namespace) -> int:
     epochs_no_improve = 0
     history: List[Dict] = []
 
-    if ckpt_mgr.latest_checkpoint and state_path.exists() and not args.fresh:
-        print(f"[RESUME] Restoring native TF checkpoint {ckpt_mgr.latest_checkpoint} ...")
-        ckpt.restore(ckpt_mgr.latest_checkpoint).expect_partial()
+    if (ckpt_mgr.latest_checkpoint or best_path.exists()) and not args.fresh:
+        if not state_path.exists():
+            raise RuntimeError(
+                f"Refusing to resume from {ckpt_dir}: checkpoint files exist without training_state.json! "
+                "Do NOT resume Experiment 1 weights inside Experiment 2; use a clean checkpoint_dir or pass --fresh."
+            )
         st = json.loads(state_path.read_text(encoding="utf-8"))
-        start_epoch = int(ep_var.numpy())
-        best_val_face_loss = float(best_var.numpy())
-        best_val_nme = st.get("best_val_nme")
-        epochs_no_improve = int(st.get("epochs_no_improve", 0))
-        history = list(st.get("history", []))
-        _restore_rng_state(rng, np_rng, st.get("rng_state") or {})
-        print(
-            f"[RESUME] epoch={start_epoch + 1}/{total_epochs} | global_step={int(step_var.numpy())} "
-            f"| opt_iterations={int(optimizer.iterations.numpy())} | best_val_face_loss={best_val_face_loss:.4f}"
-        )
+        validate_resume_compatibility(st, cfg)
+
+        expected_metric_version = int(cfg.get("validation_metric_version", 2))
+        if int(st.get("validation_metric_version", 0)) != expected_metric_version:
+            raise RuntimeError(
+                f"Checkpoint validation metric version mismatch: "
+                f"saved={st.get('validation_metric_version')} "
+                f"current={expected_metric_version}"
+            )
+
+        if expected_metric_version >= 3:
+            if st.get("dataset_contract") != dataset_contract:
+                raise RuntimeError(
+                    "Dataset/candidate fingerprint mismatch on resume. "
+                    "The manifest, candidate file, or candidate counts differ "
+                    "from the original run. Refusing to resume."
+                )
+
+        if warm_start_info is None:
+            warm_start_info = st.get("warm_start_info")
+        if ckpt_mgr.latest_checkpoint:
+            print(f"[RESUME] Restoring native TF checkpoint {ckpt_mgr.latest_checkpoint} ...")
+            ckpt.restore(ckpt_mgr.latest_checkpoint).expect_partial()
+            start_epoch = int(ep_var.numpy())
+            best_val_face_loss = float(st["best_val_face_loss"])
+            if not math.isfinite(best_val_face_loss):
+                raise RuntimeError("Saved recalibrated best validation loss is not finite.")
+            best_var.assign(best_val_face_loss)
+            best_val_nme = st.get("best_val_nme")
+            epochs_no_improve = int(st.get("epochs_no_improve", 0))
+            history = list(st.get("history", []))
+            _restore_rng_state(rng, np_rng, st.get("rng_state") or {})
+            print(
+                f"[RESUME] epoch={start_epoch + 1}/{total_epochs} | applied_steps={int(step_var.numpy())} "
+                f"| base_opt_iterations={int(base_opt.iterations.numpy())} | best_val_face_loss={best_val_face_loss:.4f}"
+            )
 
     dataset_root = args.dataset_root
 
@@ -1009,69 +1946,271 @@ def run_training(args: argparse.Namespace) -> int:
     patience = int(cfg["early_stopping_patience"])
     lr0 = float(cfg["initial_learning_rate"])
     lr_min = float(cfg["min_learning_rate"])
+    comp_keys = [
+        "face_presence_bce", "face_corner_wing", "face_occlusion_mse", "face_landmark_conf_bce",
+        "cube_presence_bce", "cube_bbox_l1", "sticker_ce", "face_loss", "aux_loss", "total_loss",
+    ]
+    epoch_diagnostics: List[Dict] = []
 
     for epoch in range(start_epoch, total_epochs):
         prog = epoch / max(1, total_epochs - 1)
         lr = lr_min + 0.5 * (lr0 - lr_min) * (1.0 + math.cos(math.pi * prog))
-        (base_opt if use_fp16 else optimizer).learning_rate.assign(lr)
+        base_opt.learning_rate.assign(lr)
 
-        epoch_recs = build_balanced_epoch_schedule(train_recs, cfg, epoch=epoch, seed=seed)
+        epoch_recs = build_balanced_epoch_schedule(
+            train_recs, cfg, epoch=epoch, seed=seed
+        )
         dist = summarize_epoch_distribution(epoch_recs, cfg)
-        print(f"[EPOCH {epoch + 1} SAMPLING] size={dist['epoch_size']} shares={dist['raw_shares']} unlabeled_in_epoch={dist['unlabeled_excluded_count']}")
 
-        t_face_losses, t_aux_losses, t_total_losses = [], [], []
+        candidate_draws = [
+            r for r in epoch_recs
+            if r.image_path in candidate_train_paths
+        ]
+        candidate_unique_images = {
+            r.image_path for r in candidate_draws
+        }
+        candidate_unique_groups = {
+            r.group_id for r in candidate_draws
+        }
+        candidate_sampling = {
+            "draws": len(candidate_draws),
+            "unique_images": len(candidate_unique_images),
+            "unique_groups": len(candidate_unique_groups),
+            "schedule_share": round(
+                len(candidate_draws) / max(len(epoch_recs), 1), 5
+            ),
+        }
+
+        print(
+            f"[EPOCH {epoch + 1} SAMPLING] size={dist['epoch_size']} "
+            f"shares={dist['raw_shares']} "
+            f"| sdr_candidate_draws={candidate_sampling['draws']} "
+            f"unique_images={candidate_sampling['unique_images']} "
+            f"unique_groups={candidate_sampling['unique_groups']} "
+            f"share={candidate_sampling['schedule_share']:.2%} "
+            f"| unlabeled_in_epoch={dist['unlabeled_excluded_count']}"
+        )
+
+        t_comps: Dict[str, List[float]] = {k: [] for k in comp_keys}
+        updater = OptimizerUpdateTracker()
         for b_start in range(0, len(epoch_recs), batch_size):
             batch_items = epoch_recs[b_start : b_start + batch_size]
             if not batch_items:
                 continue
             bx, targets = make_batch(batch_items, is_train=True)
+            ls_before = _extract_loss_scale(optimizer, use_fp16)
+            opt_it_before = int(base_opt.iterations.numpy())
             with tf.GradientTape() as tape:
                 preds = model(bx, training=True)
-                f_loss, a_loss, tot_loss = _compute_loss_components_tf(preds, *targets, lw)
-                opt_loss = optimizer.get_scaled_loss(tot_loss) if use_fp16 else tot_loss
+                lc = _compute_loss_components_tf(preds, *targets, lw)
+                opt_loss = optimizer.get_scaled_loss(lc["total_loss"]) if use_fp16 else lc["total_loss"]
             grads = tape.gradient(opt_loss, model.trainable_variables)
             if use_fp16:
                 grads = optimizer.get_unscaled_gradients(grads)
+            grad_norm, grads_finite = _compute_grad_norm_and_finiteness(grads)
             optimizer.apply_gradients(zip(grads, model.trainable_variables))
-            step_var.assign_add(1)
-            t_face_losses.append(float(f_loss.numpy()))
-            t_aux_losses.append(float(a_loss.numpy()))
-            t_total_losses.append(float(tot_loss.numpy()))
+            opt_it_after = int(base_opt.iterations.numpy())
+            ls_after = _extract_loss_scale(optimizer, use_fp16)
+            applied = updater.record_step(
+                opt_it_before=opt_it_before,
+                opt_it_after=opt_it_after,
+                loss_scale_before=ls_before,
+                loss_scale_after=ls_after,
+                grad_norm=grad_norm,
+                grads_finite=grads_finite,
+            )
+            # Only advance global applied-update counter when underlying AdamW actually updated!
+            if applied:
+                step_var.assign_add(1)
+            for k in comp_keys:
+                val = float(lc[k].numpy())
+                if math.isfinite(val):
+                    t_comps[k].append(val)
 
-        v_face_losses, v_aux_losses, v_total_losses = [], [], []
+        val_component_keys = [
+            "face_presence_bce", "face_corner_wing", "face_occlusion_mse",
+            "face_landmark_conf_bce", "cube_presence_bce", "cube_bbox_l1",
+            "sticker_ce",
+        ]
+        v_num = {k: 0.0 for k in val_component_keys}
+        v_den = {k: 0.0 for k in val_component_keys}
+
         val_nmes: List[float] = []
+        val_nmes_by_fc: Dict[int, List[float]] = defaultdict(list)
         val_neg_tot = val_neg_fp = 0
+
+        # Candidate-derived annotations are evaluated separately and NEVER
+        # contribute to the primary validation loss or checkpoint selection.
+        pseudo_val_nmes: List[float] = []
+        pseudo_val_image_nmes: List[float] = []
+        pseudo_val_nmes_by_group: Dict[str, List[float]] = defaultdict(list)
+        pseudo_corner_loss_num = 0.0
+        pseudo_corner_loss_den = 0.0
+
         for b_start in range(0, len(val_recs), batch_size):
             batch_items = val_recs[b_start : b_start + batch_size]
             bx, targets = make_batch(batch_items, is_train=False)
             preds = model(bx, training=False)
-            f_loss, a_loss, tot_loss = _compute_loss_components_tf(preds, *targets, lw)
-            v_face_losses.append(float(f_loss.numpy()))
-            v_aux_losses.append(float(a_loss.numpy()))
-            v_total_losses.append(float(tot_loss.numpy()))
+            lc = _compute_loss_components_tf(preds, *targets, lw)
+
+            (
+                _, m_corners, _, m_bbox, _, m_stickers, w_sample,
+                m_cube_cls, m_face_cls, m_occlusion, m_landmark_confidence,
+            ) = targets
+
+            # Recover each masked component's numerator and accumulate its
+            # actual supervision denominator across the complete validation set.
+            batch_denoms = {
+                "face_presence_bce": float(np.sum(m_face_cls * w_sample)),
+                "face_corner_wing": float(np.sum(m_corners * w_sample[:, None])),
+                "face_occlusion_mse": float(np.sum(m_occlusion)),
+                "face_landmark_conf_bce": float(np.sum(m_landmark_confidence)),
+                "cube_presence_bce": float(np.sum(m_cube_cls * w_sample)),
+                "cube_bbox_l1": float(np.sum(m_bbox * w_sample)),
+                "sticker_ce": float(np.sum(m_stickers)),
+            }
+
+            for k in val_component_keys:
+                val = float(lc[k].numpy())
+                denom = batch_denoms[k]
+                if math.isfinite(val) and denom > 0.0:
+                    v_num[k] += val * (denom + 1e-6)
+                    v_den[k] += denom
 
             pf_np = np.asarray(preds["face_keypoint_slots"], dtype=np.float32)
+
             for bi, rec in enumerate(batch_items):
                 if rec.is_negative:
                     val_neg_tot += 1
-                    if any(float(s[0]) >= 0.55 and float(s[1]) <= 0.45 and float(s[2]) >= 0.35 for s in pf_np[bi]):
+                    if any(
+                        float(s[0]) >= 0.55
+                        and float(s[1]) <= 0.45
+                        and float(s[2]) >= 0.35
+                        for s in pf_np[bi]
+                    ):
                         val_neg_fp += 1
-                elif rec.has_face_corners and rec.faces:
-                    for gt_f in rec.faces[:max_faces]:
-                        best_slot = max(pf_np[bi], key=lambda s: float(s[0]))
-                        pts = [(float(best_slot[3 + 2 * k]), float(best_slot[4 + 2 * k])) for k in range(4)]
-                        val_nmes.append(compute_corner_nme(pts, gt_f.corners_norm))
 
-        tr_tot = float(np.mean(t_total_losses)) if t_total_losses else float("nan")
-        va_face = float(np.mean(v_face_losses)) if v_face_losses else float("nan")
-        va_aux = float(np.mean(v_aux_losses)) if v_aux_losses else float("nan")
-        va_tot = float(np.mean(v_total_losses)) if v_total_losses else float("nan")
+                elif rec.has_face_corners and rec.faces:
+                    slot_errs = match_validation_face_slots(
+                        pf_np[bi], rec.faces, max_faces=max_faces
+                    )
+                    val_nmes.extend(slot_errs)
+                    val_nmes_by_fc[len(slot_errs)].extend(slot_errs)
+
+        for b_start in range(0, len(pseudo_val_recs), batch_size):
+            pseudo_batch = pseudo_val_recs[b_start : b_start + batch_size]
+            bx, pseudo_targets = make_batch(pseudo_batch, is_train=False)
+            pseudo_preds = model(bx, training=False)
+            pseudo_losses = _compute_loss_components_tf(
+                pseudo_preds, *pseudo_targets, lw
+            )
+
+            (
+                _, pseudo_m_corners, _, _, _, _, pseudo_w_sample,
+                _, _, _, _,
+            ) = pseudo_targets
+
+            pseudo_den = float(
+                np.sum(pseudo_m_corners * pseudo_w_sample[:, None])
+            )
+            if pseudo_den > 0.0:
+                pseudo_corner_loss_num += (
+                    float(pseudo_losses["face_corner_wing"].numpy())
+                    * (pseudo_den + 1e-6)
+                )
+                pseudo_corner_loss_den += pseudo_den
+
+            pseudo_slots_np = np.asarray(
+                pseudo_preds["face_keypoint_slots"], dtype=np.float32
+            )
+
+            for bi, rec in enumerate(pseudo_batch):
+                slot_errors = match_validation_face_slots(
+                    pseudo_slots_np[bi], rec.faces, max_faces=max_faces
+                )
+                if slot_errors:
+                    image_nme = float(np.mean(slot_errors))
+                    pseudo_val_nmes.extend(slot_errors)
+                    pseudo_val_image_nmes.append(image_nme)
+                    pseudo_val_nmes_by_group[rec.group_id].append(image_nme)
+
+        va_pseudo_nme_face_weighted = (
+            round(float(np.mean(pseudo_val_nmes)), 5)
+            if pseudo_val_nmes else None
+        )
+        va_pseudo_nme_image_macro = (
+            round(float(np.mean(pseudo_val_image_nmes)), 5)
+            if pseudo_val_image_nmes else None
+        )
+        pseudo_group_means = [
+            float(np.mean(values))
+            for values in pseudo_val_nmes_by_group.values()
+            if values
+        ]
+        va_pseudo_nme_group_macro = (
+            round(float(np.mean(pseudo_group_means)), 5)
+            if pseudo_group_means else None
+        )
+        va_pseudo_corner_loss = (
+            round(
+                pseudo_corner_loss_num / (pseudo_corner_loss_den + 1e-6),
+                5,
+            )
+            if pseudo_corner_loss_den > 0.0 else None
+        )
+
+        v_values = {
+            k: (
+                v_num[k] / (v_den[k] + 1e-6)
+                if v_den[k] > 0.0 else None
+            )
+            for k in val_component_keys
+        }
+
+        v_means = {
+            k: round(value, 5) if value is not None else None
+            for k, value in v_values.items()
+        }
+
+        face_loss_value = sum(
+            lw[k] * v_values[k]
+            for k in (
+                "face_presence_bce", "face_corner_wing",
+                "face_occlusion_mse", "face_landmark_conf_bce",
+            )
+            if v_values[k] is not None
+        )
+
+        aux_loss_value = sum(
+            lw[k] * v_values[k]
+            for k in ("cube_presence_bce", "cube_bbox_l1", "sticker_ce")
+            if v_values[k] is not None
+        )
+
+        v_means["face_loss"] = round(face_loss_value, 5)
+        v_means["aux_loss"] = round(aux_loss_value, 5)
+        v_means["total_loss"] = round(face_loss_value + aux_loss_value, 5)
+
+        t_means = {
+            k: round(float(np.mean(v)), 5) if v else None
+            for k, v in t_comps.items()
+        }
+
+        tr_tot = t_means["total_loss"] if t_means["total_loss"] is not None else float("nan")
+        va_face = v_means["face_loss"]
+        va_aux = v_means["aux_loss"]
+        va_tot = v_means["total_loss"]
+
         va_nme = round(float(np.mean(val_nmes)), 5) if val_nmes else None
+        va_nme_by_fc = {
+            f"{fc}f": round(float(np.mean(errs)), 5)
+            for fc, errs in sorted(val_nmes_by_fc.items())
+        }
         va_neg_fp = round(val_neg_fp / max(val_neg_tot, 1), 4) if val_neg_tot else None
+        upd_summary = updater.summary()
 
         # Select best checkpoint STRICTLY by deployed `face_keypoint_slots` val loss
-        # (never letting stripped auxiliary heads dominate selection!)
-        improved = va_face < best_val_face_loss
+        improved = math.isfinite(va_face) and va_face < best_val_face_loss
         if improved:
             best_val_face_loss = va_face
             best_val_nme = va_nme
@@ -1083,30 +2222,65 @@ def run_training(args: argparse.Namespace) -> int:
 
         ep_var.assign(epoch + 1)
         ckpt_mgr.save()
-        history.append({
+        ep_record = {
             "epoch": epoch + 1,
-            "global_step": int(step_var.numpy()),
+            "global_applied_step": int(step_var.numpy()),
+            "base_optimizer_iterations": int(base_opt.iterations.numpy()),
             "lr": round(lr, 7),
             "train_loss": round(tr_tot, 5),
-            "train_face_loss": round(float(np.mean(t_face_losses)), 5) if t_face_losses else None,
+            "train_face_loss": t_means["face_loss"],
+            "train_components": t_means,
             "val_face_loss": round(va_face, 5),
             "val_aux_loss": round(va_aux, 5),
             "val_total_loss": round(va_tot, 5),
+            "val_components": v_means,
+            # Primary validation uses original manifest source annotations.
+            # These are not necessarily all manually verified ground truth.
+            "val_corner_nme_primary_source_annotated": va_nme,
+
+            # Retained only for compatibility with older report consumers.
             "val_corner_nme_synthetic": va_nme,
+            "val_corner_nme_by_face_count": va_nme_by_fc,
             "val_hard_neg_fp_rate_procedural": va_neg_fp,
+
+            # Derived candidate labels are diagnostic-only, group-macro reported.
+            "val_pseudo_corner_nme_face_weighted": va_pseudo_nme_face_weighted,
+            "val_pseudo_corner_nme_image_macro": va_pseudo_nme_image_macro,
+            "val_pseudo_corner_nme_group_macro": va_pseudo_nme_group_macro,
+            "val_pseudo_corner_wing_loss": va_pseudo_corner_loss,
+            "val_pseudo_images": len(pseudo_val_recs),
+            "val_pseudo_groups": len(pseudo_val_nmes_by_group),
+            "val_pseudo_faces": len(pseudo_val_nmes),
+
+            "optimizer_updates": upd_summary,
             "sampling_shares": dist["raw_shares"],
-        })
+            "derived_candidate_sampling": candidate_sampling,
+        }
+        history.append(ep_record)
+        epoch_diagnostics.append({"epoch": epoch + 1, "optimizer_updates": upd_summary, "train_components": t_means, "val_components": v_means})
         state_path.write_text(
             json.dumps(
                 {
+                    "experiment_name": cfg.get("experiment_name"),
+                    "preprocessing_contract": cfg.get("preprocessing_contract"),
                     "epoch": epoch + 1,
                     "global_step": int(step_var.numpy()),
-                    "optimizer_iterations": int(optimizer.iterations.numpy()),
+                    "base_optimizer_iterations": int(base_opt.iterations.numpy()),
                     "best_val_face_loss": best_val_face_loss,
+                    "validation_metric_version": int(
+                        cfg.get("validation_metric_version", 2)
+                    ),
                     "best_val_nme": best_val_nme,
-                    "selection_metric": "val_face_loss (deployed face_keypoint_slots head only)",
+                    "selection_metric": (
+                        "val_face_loss_primary_source_annotated_global_mask_weighted_v3"
+                        if int(cfg.get("validation_metric_version", 2)) >= 3
+                        else "val_face_loss_global_mask_weighted_v2"
+                    ),
                     "epochs_no_improve": epochs_no_improve,
                     "accelerator": accel,
+                    "model_contract": pp_info,
+                    "dataset_contract": dataset_contract,
+                    "warm_start_info": warm_start_info,
                     "config": cfg,
                     "rng_state": _serialize_rng_state(rng, np_rng),
                     "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1116,10 +2290,26 @@ def run_training(args: argparse.Namespace) -> int:
             ),
             encoding="utf-8",
         )
+        diag_path.write_text(
+            json.dumps(
+                {
+                    "experiment_name": cfg.get("experiment_name"),
+                    "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "model_contract": pp_info,
+                    "epochs": epoch_diagnostics,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         print(
             f"Epoch {epoch + 1:03d}/{total_epochs} | lr={lr:.6f} | tr={tr_tot:.4f} "
-            f"| val_face={va_face:.4f} (nme_syn={va_nme}, neg_fp={va_neg_fp}) "
-            f"| val_aux={va_aux:.4f} {'*BEST*' if improved else ''}",
+            f"| val_face_primary={va_face:.4f} "
+            f"(nme_source_annotated={va_nme}, neg_fp={va_neg_fp}) "
+            f"| pseudo_nme_group={va_pseudo_nme_group_macro} "
+            f"| val_aux={va_aux:.4f} | upd={upd_summary['applied_updates']}/{upd_summary['attempted_batches']} "
+            f"(skip={upd_summary['skipped_updates']}, ls_chg={upd_summary['loss_scale_changes']}) "
+            f"{'*BEST*' if improved else ''}",
             flush=True,
         )
 
@@ -1134,22 +2324,53 @@ def run_training(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="CubeGuide MobileNetV3-Small Multi-Task Trainer")
     parser.add_argument("--manifest", type=pathlib.Path, help="Path to unified_manifest.jsonl")
+    parser.add_argument(
+        "--face-corner-candidates",
+        type=pathlib.Path,
+        default=None,
+        help="Optional quality-gated derived face-corner JSONL overlay; never edits the base manifest",
+    )
     parser.add_argument("--dataset-root", type=pathlib.Path, default=REPO_ROOT, help="Base dir for manifest relative paths")
     parser.add_argument("--config", type=pathlib.Path, default=DEFAULT_CONFIG)
     parser.add_argument("--checkpoint-dir", type=pathlib.Path, default=REPO_ROOT / "ml" / "checkpoints")
     parser.add_argument("--validate-splits", action="store_true")
     parser.add_argument("--check-near-dups", action="store_true", help="Also count cross-split Hamming<=5 pairs")
+    parser.add_argument("--diagnose-preflight", action="store_true", help="Run 1 forward+backward diagnostic check")
     parser.add_argument("--smoke-test-resume", action="store_true", help="Run 2-step TF checkpoint save/restore check")
     parser.add_argument("--train", action="store_true")
     parser.add_argument("--epochs", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=0)
     parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoint and train from scratch")
-    parser.add_argument("--allow-cpu-smoke-test", action="store_true", help="Allow tiny <=2-epoch CPU smoke test ONLY")
+    parser.add_argument(
+        "--warm-start-model",
+        type=pathlib.Path,
+        default=None,
+        help="Optional Keras model used for weight-only initialization; requires --fresh and an empty checkpoint directory",
+    )
+    cpu_mode = parser.add_mutually_exclusive_group()
+    cpu_mode.add_argument("--allow-cpu-smoke-test", action="store_true", help="Allow CPU smoke tests capped at 2 effective epochs")
+    cpu_mode.add_argument("--allow-cpu-training", action="store_true", help="Explicitly permit full training on CPU; slower than GPU")
     args = parser.parse_args()
+
+    if args.face_corner_candidates is not None and not args.face_corner_candidates.is_file():
+        parser.error(f"Candidate file does not exist: {args.face_corner_candidates}")
+
+    if args.warm_start_model is not None:
+        if not args.train:
+            parser.error("--warm-start-model requires --train")
+        if not args.fresh:
+            parser.error("--warm-start-model requires --fresh")
+        if not args.warm_start_model.is_file():
+            parser.error(f"Warm-start model does not exist: {args.warm_start_model}")
+
+    if args.allow_cpu_training and (
+        not args.train or args.diagnose_preflight or args.smoke_test_resume
+    ):
+        parser.error("--allow-cpu-training is only valid with --train, not diagnostic modes.")
 
     if not args.manifest:
         print("CubeGuide MobileNetV3-Small Multi-Task Trainer ready.")
-        print("Run full GPU training in Google Colab using ml/CubeGuide_MobileNetV3_Colab_Training.ipynb.")
+        print("Run controlled GPU training in Google Colab using ml/config/mobilenetv3_small_320_exp2.json.")
         return 0
 
     if not args.manifest.exists():
@@ -1157,12 +2378,15 @@ def main() -> int:
         return 2
 
     if args.validate_splits:
-        recs = load_manifest_jsonl(args.manifest)
+        recs = load_manifest_jsonl(args.manifest, args.face_corner_candidates)
         report = validate_manifest_integrity(recs, report_near_dups=args.check_near_dups)
         print(json.dumps(report, indent=2))
         print("ZERO_LEAKAGE_VERIFIED=true")
-        if not args.train and not args.smoke_test_resume:
+        if not args.train and not args.smoke_test_resume and not args.diagnose_preflight:
             return 0
+
+    if args.diagnose_preflight:
+        return run_preflight_diagnostics(args)
 
     if args.smoke_test_resume:
         return run_resume_smoke_test(args)

@@ -44,7 +44,8 @@ class CubeFaceAnalyzer(
     autoHoldMs: Long = 460L,
     colorConfig: ColorCalibrationConfig = ColorCalibrationConfig(),
     private val orderIndependentMode: Boolean = true,
-    private val neuralDetector: com.cubeguide.app.vision.hybrid.NeuralFaceKeypointDetector? = null
+    private val neuralDetector: com.cubeguide.app.vision.hybrid.NeuralFaceKeypointDetector? = null,
+    private val cubeBboxDetector: com.cubeguide.app.vision.hybrid.CubeBboxDetector? = null
 ) {
     private val yuvConverter = CameraYuvConverter()
     private val pipeline = CubeScanPipeline(autoHoldMs = autoHoldMs, colorConfig = colorConfig)
@@ -68,6 +69,10 @@ class CubeFaceAnalyzer(
     private var lastAnalyzedMs: Long = 0L
     private var lastLogMs: Long = 0L
     private var lastLoggedState: ScannerState? = null
+    private var lastOnnxRunMs: Long = 0L
+    private var lastOnnxBox: com.cubeguide.app.vision.hybrid.CubeBboxDetection? = null
+    private var lastOnnxBoxMs: Long = 0L
+    private var lastOnnxLatencyMs: Double = -1.0
 
     @Volatile var previewWidth: Int = 0
     @Volatile var previewHeight: Int = 0
@@ -156,6 +161,40 @@ class CubeFaceAnalyzer(
 
         val step = if (image.width >= 1000 || image.height >= 1000) 2 else 1
         val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return null
+        return analyzeRgbMatLocked(rgb, nowMs, t0, maxCandidates, enableMultiScaleHalfPass, runtimeProfile)
+    }
+
+    internal fun analyzeRgbMat(
+        rgb: Mat,
+        nowMs: Long = System.currentTimeMillis(),
+        maxCandidates: Int = 6,
+        enableMultiScaleHalfPass: Boolean = true,
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null
+    ): ScanFrameFeedback? {
+        if (isClosing) return null
+        synchronized(nativeLock) {
+            if (isClosing || matsReleased) return null
+            if (!OpenCvInitializer.ensureInitialized()) return null
+            lastAnalyzedMs = nowMs
+            return analyzeRgbMatLocked(
+                rgb = rgb,
+                nowMs = nowMs,
+                t0 = System.nanoTime(),
+                maxCandidates = maxCandidates,
+                enableMultiScaleHalfPass = enableMultiScaleHalfPass,
+                runtimeProfile = runtimeProfile
+            )
+        }
+    }
+
+    private fun analyzeRgbMatLocked(
+        rgb: Mat,
+        nowMs: Long,
+        t0: Long,
+        maxCandidates: Int,
+        enableMultiScaleHalfPass: Boolean,
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?
+    ): ScanFrameFeedback? {
         if (rgb.empty()) return null
         val w = rgb.cols()
         val h = rgb.rows()
@@ -204,8 +243,10 @@ class CubeFaceAnalyzer(
                 )
             )
         } else {
-            val neuralQuads = if (runtimeProfile?.allowNeuralInference == true &&
-                neuralDetector?.status?.isModelLoaded == true
+            val neuralQuads = if (runtimeProfile?.allowNeuralInference != false &&
+                neuralDetector != null &&
+                (neuralDetector.status.isModelLoaded ||
+                    (neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector)?.ensureLoaded() == true)
             ) {
                 val needed = w * h * 3
                 if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
@@ -214,20 +255,65 @@ class CubeFaceAnalyzer(
                     RawQuadCandidate(
                         corners = nf.cornersPx,
                         priorScore = (nf.faceConfidence * nf.landmarkConfidence * (1f - nf.occlusionScore)).toDouble(),
-                        source = "litert-mbv3-keypoints"
+                        source = "mbv3-fp32-keypoints"
                     )
                 }
             } else {
                 emptyList()
             }
-            val cvQuads = detectCandidatesInRect(
+            var onnxUsed = false
+            val effectiveSearchRect = if (!usedRoi &&
+                runtimeProfile?.allowNeuralInference != false &&
+                cubeBboxDetector?.status?.isModelLoaded == true
+            ) {
+                val activeBox = if ((nowMs - lastOnnxRunMs) >= ONNX_REDETECT_COOLDOWN_MS) {
+                    val needed = w * h * 3
+                    if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
+                    rgb.get(0, 0, fullFrameRgbScratch)
+                    val tOnnx = System.nanoTime()
+                    val det = cubeBboxDetector.detect(PatchRgb(w, h, fullFrameRgbScratch), useZoom = true)
+                    lastOnnxLatencyMs = (System.nanoTime() - tOnnx) / 1_000_000.0
+                    lastOnnxRunMs = nowMs
+                    lastOnnxBox = det
+                    if (det != null) lastOnnxBoxMs = nowMs
+                    det
+                } else if (lastOnnxBox != null && (nowMs - lastOnnxBoxMs) <= ONNX_BOX_CACHE_TTL_MS) {
+                    lastOnnxBox
+                } else {
+                    null
+                }
+                if (activeBox != null) {
+                    onnxUsed = true
+                    com.cubeguide.app.vision.hybrid.CubeVisionPreprocess.expandToPixelRoi(
+                        box = activeBox,
+                        bounds = fullVisibleRect,
+                        margin = ONNX_ROI_MARGIN
+                    )
+                } else {
+                    plan.searchRoi
+                }
+            } else {
+                plan.searchRoi
+            }
+            var cvQuads = detectCandidatesInRect(
                 fullRgb = rgb,
-                searchRect = plan.searchRoi,
+                searchRect = effectiveSearchRect,
                 maxCandidates = maxCandidates,
                 tracker = tracker,
                 nowMs = nowMs,
                 enableMultiScaleHalfPass = enableMultiScaleHalfPass
             )
+            // If ONNX-guided ROI yielded no raw OpenCV quads, immediately fall back to full visible frame
+            if (onnxUsed && cvQuads.isEmpty() && effectiveSearchRect != fullVisibleRect) {
+                cvQuads = detectCandidatesInRect(
+                    fullRgb = rgb,
+                    searchRect = fullVisibleRect,
+                    maxCandidates = maxCandidates,
+                    tracker = tracker,
+                    nowMs = nowMs,
+                    enableMultiScaleHalfPass = enableMultiScaleHalfPass
+                )
+            }
             if (neuralQuads.isEmpty()) cvQuads else (neuralQuads + cvQuads)
         }
 
@@ -235,14 +321,21 @@ class CubeFaceAnalyzer(
         // so single-frame edge ripples on stickerless cubes NEVER cause flicker or reset holdProgress.
         // Every pixel is STILL strictly verified by Gate 1-4 (blank walls/removed cubes fail Gate 2 instantly!).
         val predicted = plan.predictedCorners
-        if (usedRoi && predicted != null && predicted.size == 4) {
-            val alreadyNear = rawQuads.any {
-                ProjectiveTransform.quadBoundsOverlapRatio(it.corners, predicted) > 0.80
+        if (plan.mode == QuadTrackerMode.TRACKING && predicted != null && predicted.size == 4) {
+            val predSide = ProjectiveTransform.averageSideLength(predicted).coerceAtLeast(1.0)
+            val alreadyNear = rawQuads.any { cand ->
+                val aligned = ProjectiveTransform.orderQuadClockwise(cand.corners, predicted)
+                var maxD = 0.0
+                for (i in 0 until 4) {
+                    val d = hypot(aligned[i].x - predicted[i].x, aligned[i].y - predicted[i].y)
+                    if (d > maxD) maxD = d
+                }
+                maxD < predSide * 0.045
             }
             if (!alreadyNear) {
                 rawQuads = rawQuads + RawQuadCandidate(
                     corners = predicted,
-                    priorScore = 0.25,
+                    priorScore = 1.20,
                     source = "tracker-predicted"
                 )
             }
@@ -350,7 +443,8 @@ class CubeFaceAnalyzer(
             Log.i(
                 TAG,
                 "state=${fb.scannerState} reg=${fb.registeredFacesSnapshot.size}/6 faces=${mappedOverlays.size} " +
-                    "ms=${"%.1f".format(elapsedMs)} frame=${w}x${h} pv=${pW}x${pH} " +
+                    "ms=${"%.1f".format(elapsedMs)} onnx=${if (lastOnnxLatencyMs >= 0.0) "%.1f".format(lastOnnxLatencyMs) else "-"} " +
+                    "frame=${w}x${h} pv=${pW}x${pH} " +
                     "cands=${faceCandidates.size} roi=$usedRoi $quadStr " +
                     "gates=[1p=${g.gate1Presence},1a=${g.gate1Aligned},2g=${g.gate2Grid},3c=${g.gate3Colors},4q=${g.gate4Quality}] " +
                     "grid=${gm?.validBoundaries ?: -1}/12 std=${"%.1f".format(gm?.meanCoreLabStd ?: -1.0)} " +
@@ -483,6 +577,9 @@ class CubeFaceAnalyzer(
 
     companion object {
         private const val TAG = "CubeGuideScan"
+        private const val ONNX_REDETECT_COOLDOWN_MS = 220L
+        private const val ONNX_BOX_CACHE_TTL_MS = 350L
+        private const val ONNX_ROI_MARGIN = 1.45
 
         /**
          * Full-frame multi-cue, multi-scale OpenCV quadrilateral + sticker-cluster candidate finder.
@@ -665,13 +762,24 @@ class CubeFaceAnalyzer(
             out: MutableList<RawQuadCandidate>
         ) {
             data class SBox(val cx: Double, val cy: Double, val side: Double, val pts: List<Pt2D>)
-            val boxes = ArrayList<SBox>(stickerContours.size)
+            val rawBoxes = ArrayList<SBox>(stickerContours.size)
             for (c in stickerContours) {
                 val r = Imgproc.boundingRect(c)
                 val side = 0.5 * (r.width + r.height)
                 if (side < 12.0) continue
                 val pts = c.toArray().map { Pt2D(it.x, it.y) }
-                boxes.add(SBox(r.x + r.width * 0.5, r.y + r.height * 0.5, side, pts))
+                rawBoxes.add(SBox(r.x + r.width * 0.5, r.y + r.height * 0.5, side, pts))
+            }
+            // Deduplicate nested/overlapping RETR_LIST + adaptiveThreshold contours of the same sticker
+            // before clustering so a true 9-sticker face doesn't balloon to 18-27 boxes and get rejected!
+            rawBoxes.sortByDescending { it.side }
+            val boxes = ArrayList<SBox>(rawBoxes.size)
+            for (b in rawBoxes) {
+                val isDup = boxes.any { ex ->
+                    val ratio = min(b.side, ex.side) / max(b.side, ex.side)
+                    ratio >= 0.65 && hypot(b.cx - ex.cx, b.cy - ex.cy) <= min(b.side, ex.side) * 0.45
+                }
+                if (!isDup) boxes.add(b)
             }
             val used = BooleanArray(boxes.size)
             for (i in boxes.indices) {

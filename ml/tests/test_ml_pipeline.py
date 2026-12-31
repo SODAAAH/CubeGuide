@@ -129,7 +129,12 @@ class TestMlPipeline(unittest.TestCase):
         self.assertIn("const val STRIDE = 11", kt)
         self.assertIn(cfg["export"]["model_asset_path"], kt)
         gradle = (REPO_ROOT / "app/build.gradle.kts").read_text(encoding="utf-8")
-        self.assertIn('noCompress += "tflite"', gradle)
+        no_compress = next(
+            (line for line in gradle.splitlines() if "noCompress +=" in line),
+            "",
+        )
+        self.assertIn('"tflite"', no_compress)
+        self.assertIn('"onnx"', no_compress)
 
     def test_encode_batch_targets_masks_bbox_only_and_weights_real_higher(self):
         real_bbox_only = SampleRecord(
@@ -289,7 +294,10 @@ class TestPhase2Remediation(unittest.TestCase):
             num_sticker_classes=7,
             cfg=cfg,
         )
-        y_f, m_c, y_b, m_b, y_s, m_s, w_s, m_cube_cls, m_face_cls = targets
+        (
+            y_f, m_c, y_b, m_b, y_s, m_s, w_s, m_cube_cls, m_face_cls,
+            m_occ, m_lm,
+        ) = targets
 
         # Verified hard neg supervises negative presence only
         self.assertEqual(float(m_cube_cls[0]), 1.0)
@@ -544,6 +552,532 @@ class TestPhase2Remediation(unittest.TestCase):
         self.assertIn('"--num-negatives", "300"', joined)
         self.assertNotIn('"--num-cubes", "1600"', joined)
         self.assertIn("verify_dataset_completeness", joined)
+
+
+
+class TestPseudoLabelSupervisionMasks(unittest.TestCase):
+    """Regression tests for derived corner-only face supervision."""
+
+    def test_candidate_overlay_and_corner_only_masks(self):
+        import json
+        import tempfile
+        import numpy as np
+        from pathlib import Path
+        from train_mobilenetv3_cube_keypoints import (
+            load_manifest_jsonl,
+            encode_batch_targets_with_masks,
+            compute_masked_losses_np,
+            sort_faces_deterministically,
+            augment_image_and_targets,
+        )
+
+        positions = {
+            "A": [1, 15, 14, 2, 16, 24, 3, 17, 25],
+            "B": [4, 18, 26, 5, 19, 20, 6, 7, 8],
+            "C": [13, 23, 27, 12, 22, 21, 11, 10, 9],
+        }
+        quads = {
+            "A": [[0.10, 0.10], [0.40, 0.10], [0.40, 0.40], [0.10, 0.40]],
+            "B": [[0.45, 0.10], [0.75, 0.10], [0.75, 0.40], [0.45, 0.40]],
+            "C": [[0.10, 0.50], [0.40, 0.50], [0.40, 0.80], [0.10, 0.80]],
+        }
+
+        base = {
+            "image_path": "ml/raw_downloads/hf_seandavidreed/extracted/train/images/test.jpg",
+            "source_id": "hf_seandavidreed",
+            "domain": "real",
+            "split": "train",
+            "group_id": "seandavidreed|test_jpg",
+            "has_cube_bbox": True,
+            "cube_bbox_norm": [0.05, 0.05, 0.90, 0.90],
+            "has_face_corners": False,
+            "has_face_supervision": False,
+            "has_sticker_labels": True,
+            "faces": [],
+            "width": 100,
+            "height": 100,
+            "is_negative": False,
+        }
+
+        derived_faces = []
+        for group in ("A", "B", "C"):
+            derived_faces.append({
+                "group_id": group,
+                "positions": positions[group],
+                "corners_norm": quads[group],
+                "quality": {
+                    "method": "area_centroid_homography",
+                    "loo_p90_px": 2.0,
+                    "corners_inside_image": True,
+                    "convex": True,
+                },
+            })
+
+        candidate = {
+            "image_path": base["image_path"],
+            "source_id": base["source_id"],
+            "split": base["split"],
+            "group_id": base["group_id"],
+            "image_width": 100,
+            "image_height": 100,
+            "source_annotation": {"label_file": "train/labels/test.txt"},
+            "original_manifest_record": base,
+            "derived_faces": derived_faces,
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            manifest_path = temp / "manifest.jsonl"
+            candidate_path = temp / "candidates.jsonl"
+            manifest_path.write_text(json.dumps(base) + "\n", encoding="utf-8")
+            candidate_path.write_text(json.dumps(candidate) + "\n", encoding="utf-8")
+
+            records = load_manifest_jsonl(manifest_path, candidate_path)
+
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertTrue(rec.has_face_corners)
+        self.assertTrue(rec.has_face_supervision)
+        self.assertEqual(rec.supervision_status, "full_face_and_bbox")
+        self.assertEqual(len(rec.faces), 3)
+        self.assertTrue(all(not f.has_occlusion_label for f in rec.faces))
+        self.assertTrue(all(not f.has_landmark_confidence_label for f in rec.faces))
+        self.assertTrue(all(f.stickers_9 == [] for f in rec.faces))
+
+        sorted_faces = sort_faces_deterministically(rec.faces, max_faces=4)
+        self.assertEqual(len(sorted_faces), 3)
+        self.assertTrue(all(not f.has_occlusion_label for f in sorted_faces))
+        self.assertTrue(all(not f.has_landmark_confidence_label for f in sorted_faces))
+
+        # The flags must survive both horizontal-flip and non-flip augmentation paths.
+        aug_cfg = {
+            "brightness_range": [1.0, 1.0],
+            "contrast_range": [1.0, 1.0],
+            "blur_prob": 0.0,
+            "shadow_prob": 0.0,
+            "noise_std_range": [0.0, 0.0],
+            "glare_prob": 0.0,
+            "mask_stickers_on_horizontal_flip": True,
+        }
+        for seed in range(12):
+            _, augmented_faces, _ = augment_image_and_targets(
+                np.zeros((64, 64, 3), dtype=np.uint8),
+                rec.faces,
+                rec.cube_bbox_norm,
+                aug_cfg,
+                random.Random(seed),
+                np.random.default_rng(seed),
+            )
+            self.assertTrue(all(not f.has_occlusion_label for f in augmented_faces))
+            self.assertTrue(
+                all(not f.has_landmark_confidence_label for f in augmented_faces)
+            )
+
+        targets = encode_batch_targets_with_masks(records, 4, 7, {})
+        (
+            y_faces, m_corners, y_bbox, m_bbox, y_stickers, m_stickers,
+            w_sample, m_cube_cls, m_face_cls, m_occ, m_lm,
+        ) = targets
+
+        self.assertEqual(float(m_corners.sum()), 3.0)
+        self.assertEqual(float(m_occ.sum()), 0.0)
+        self.assertEqual(float(m_lm.sum()), 0.0)
+        self.assertEqual(float(m_stickers.sum()), 0.0)
+        self.assertEqual(float(m_face_cls[0]), 1.0)
+        self.assertEqual(float(m_cube_cls[0]), 1.0)
+        self.assertEqual(float(m_bbox[0]), 1.0)
+
+        # Corner loss remains active, while the unavailable auxiliary losses are zero.
+        p_faces = np.full((1, 4, 11), 0.5, dtype=np.float32)
+        p_bbox = np.full((1, 5), 0.5, dtype=np.float32)
+        p_stickers = np.zeros((1, 4, 9, 7), dtype=np.float32)
+        loss = compute_masked_losses_np(
+            p_faces,
+            p_bbox,
+            p_stickers,
+            targets,
+            {
+                "face_presence_bce": 1.0,
+                "face_corner_wing": 1.0,
+                "face_occlusion_mse": 1.0,
+                "face_landmark_conf_bce": 1.0,
+                "cube_presence_bce": 1.0,
+                "cube_bbox_l1": 1.0,
+                "sticker_ce": 1.0,
+            },
+        )
+        self.assertGreater(loss["face_corner_wing"], 0.0)
+        self.assertEqual(loss["face_occlusion_mse"], 0.0)
+        self.assertEqual(loss["face_landmark_conf_bce"], 0.0)
+        self.assertEqual(loss["sticker_ce"], 0.0)
+        self.assertTrue(np.isfinite(loss["total_loss"]))
+
+
+    def test_pseudo_validation_never_replaces_primary_bbox_record(self):
+        from train_mobilenetv3_cube_keypoints import (
+            FaceAnnotation,
+            SampleRecord,
+            partition_training_validation_records,
+        )
+
+        def make_face(x0, y0, x1, y1, pseudo=False):
+            return FaceAnnotation(
+                corners_norm=[
+                    (x0, y0), (x1, y0), (x1, y1), (x0, y1)
+                ],
+                occlusion_score=0.0,
+                center_color="unknown",
+                stickers_9=[],
+                has_occlusion_label=not pseudo,
+                has_landmark_confidence_label=not pseudo,
+            )
+
+        candidate_base = SampleRecord(
+            image_path="candidate_val.jpg",
+            source_id="hf_seandavidreed",
+            domain="real",
+            split="val",
+            group_id="candidate-group",
+            has_cube_bbox=True,
+            cube_bbox_norm=[0.05, 0.05, 0.95, 0.95],
+            has_face_corners=False,
+            has_sticker_labels=True,
+            faces=[],
+        )
+
+        candidate_overlay = SampleRecord(
+            **{
+                **candidate_base.__dict__,
+                "has_face_corners": True,
+                "has_face_supervision": True,
+                "supervision_status": "full_face_and_bbox",
+                "faces": [
+                    make_face(0.10, 0.10, 0.35, 0.35, pseudo=True),
+                    make_face(0.40, 0.10, 0.65, 0.35, pseudo=True),
+                    make_face(0.10, 0.45, 0.35, 0.70, pseudo=True),
+                ],
+            }
+        )
+
+        train_base = SampleRecord(
+            image_path="candidate_train.jpg",
+            source_id="hf_seandavidreed",
+            domain="real",
+            split="train",
+            group_id="candidate-train-group",
+            has_cube_bbox=True,
+            cube_bbox_norm=[0.05, 0.05, 0.95, 0.95],
+            has_face_corners=False,
+            has_sticker_labels=True,
+            faces=[],
+        )
+        train_overlay = SampleRecord(
+            **{
+                **train_base.__dict__,
+                "has_face_corners": True,
+                "has_face_supervision": True,
+                "supervision_status": "full_face_and_bbox",
+                "faces": candidate_overlay.faces,
+            }
+        )
+
+        existing_gt_val = SampleRecord(
+            image_path="existing_gt_val.jpg",
+            source_id="bop_existing",
+            domain="synthetic_pbr",
+            split="val",
+            group_id="existing-gt-group",
+            has_cube_bbox=True,
+            cube_bbox_norm=[0.1, 0.1, 0.9, 0.9],
+            has_face_corners=True,
+            has_sticker_labels=False,
+            faces=[make_face(0.2, 0.2, 0.8, 0.8)],
+        )
+
+        base_records = [candidate_base, train_base, existing_gt_val]
+        overlay_records = [
+            candidate_overlay, train_overlay, existing_gt_val
+        ]
+
+        train_recs, primary_val, pseudo_val = (
+            partition_training_validation_records(
+                base_records,
+                overlay_records,
+                {"candidate_val.jpg", "candidate_train.jpg"},
+            )
+        )
+
+        self.assertIn("candidate_train.jpg", {r.image_path for r in train_recs})
+        self.assertNotIn("candidate_val.jpg", {r.image_path for r in train_recs})
+
+        primary_by_path = {r.image_path: r for r in primary_val}
+        pseudo_by_path = {r.image_path: r for r in pseudo_val}
+
+        # Original candidate remains in primary val for its genuine bbox labels.
+        self.assertIn("candidate_val.jpg", primary_by_path)
+        self.assertTrue(primary_by_path["candidate_val.jpg"].has_cube_bbox)
+        self.assertFalse(primary_by_path["candidate_val.jpg"].has_face_corners)
+        self.assertEqual(primary_by_path["candidate_val.jpg"].faces, [])
+
+        # Its derived faces are available only in the separate pseudo stream.
+        self.assertIn("candidate_val.jpg", pseudo_by_path)
+        self.assertEqual(len(pseudo_by_path["candidate_val.jpg"].faces), 3)
+        self.assertTrue(
+            all(
+                not f.has_occlusion_label
+                and not f.has_landmark_confidence_label
+                for f in pseudo_by_path["candidate_val.jpg"].faces
+            )
+        )
+
+        # Original genuine validation annotations remain in primary validation.
+        self.assertTrue(primary_by_path["existing_gt_val.jpg"].has_face_corners)
+        self.assertEqual(len(pseudo_val), 1)
+
+
+    def test_existing_face_annotations_keep_legacy_auxiliary_supervision(self):
+        from train_mobilenetv3_cube_keypoints import (
+            FaceAnnotation,
+            SampleRecord,
+            encode_batch_targets_with_masks,
+        )
+
+        face = FaceAnnotation(
+            corners_norm=[
+                (0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)
+            ],
+            occlusion_score=0.25,
+            center_color="white",
+            stickers_9=["white"] * 9,
+        )
+        self.assertTrue(face.has_occlusion_label)
+        self.assertTrue(face.has_landmark_confidence_label)
+
+        rec = SampleRecord(
+            image_path="legacy.jpg",
+            source_id="legacy_test",
+            domain="synthetic_procedural",
+            split="train",
+            group_id="legacy-group",
+            has_cube_bbox=True,
+            cube_bbox_norm=[0.1, 0.1, 0.9, 0.9],
+            has_face_corners=True,
+            has_sticker_labels=True,
+            faces=[face],
+        )
+        targets = encode_batch_targets_with_masks([rec], 4, 7, {})
+        _, m_corners, _, _, _, _, _, _, _, m_occ, m_lm = targets
+
+        # Existing annotations retain the exact prior auxiliary-mask behavior.
+        np = __import__("numpy")
+        np.testing.assert_array_equal(m_occ, m_corners)
+        np.testing.assert_array_equal(m_lm, m_corners)
+        self.assertEqual(float(m_occ[0, 0]), 1.0)
+        self.assertEqual(float(m_lm[0, 0]), 1.0)
+
+
+class TestExperiment2Fixes(unittest.TestCase):
+    """Regression tests for Experiment 2 (double-norm, slot matching, diagnostics, isolation)."""
+
+    def _face(self, x0, y0, x1, y1, color="white"):
+        return FaceAnnotation(
+            corners_norm=[(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+            occlusion_score=0.0,
+            center_color=color,
+            stickers_9=[color] * 9,
+        )
+
+    def test_val_slot_matching_1_2_3_4_faces_uses_sorted_slot_index(self):
+        from train_mobilenetv3_cube_keypoints import (
+            compute_corner_nme,
+            match_validation_face_slots,
+            sort_faces_deterministically,
+        )
+
+        # Build 4 distinct non-overlapping faces in intentionally unsorted order
+        quads = [
+            self._face(0.55, 0.55, 0.85, 0.85, "green"),   # slot 3 (bottom-right)
+            self._face(0.10, 0.10, 0.40, 0.40, "white"),   # slot 0 (top-left)
+            self._face(0.10, 0.55, 0.40, 0.85, "red"),     # slot 2 (bottom-left)
+            self._face(0.55, 0.10, 0.85, 0.40, "blue"),    # slot 1 (top-right)
+        ]
+
+        for n_faces in (1, 2, 3, 4):
+            gt_subset = quads[:n_faces]
+            sorted_gt = sort_faces_deterministically(gt_subset, max_faces=4)
+            pred_slots = np.zeros((4, 11), dtype=np.float32)
+            # Assign slot 0 highest confidence (0.99), but give every slot its OWN exact GT corners
+            for s, fa in enumerate(sorted_gt):
+                pred_slots[s, 0] = 0.99 - 0.15 * s
+                for k, (px, py) in enumerate(fa.corners_norm):
+                    pred_slots[s, 3 + 2 * k] = px
+                    pred_slots[s, 4 + 2 * k] = py
+
+            nmes = match_validation_face_slots(pred_slots, gt_subset, max_faces=4)
+            self.assertEqual(len(nmes), n_faces)
+            for err in nmes:
+                self.assertAlmostEqual(err, 0.0, places=6)
+
+            # Corrupt slot 0 ONLY when n_faces >= 2: old argmax bug would blow up ALL faces!
+            if n_faces >= 2:
+                corrupted = pred_slots.copy()
+                corrupted[0, 3:11] = [0.0, 0.0, 0.05, 0.0, 0.05, 0.05, 0.0, 0.05]
+                nmes_corrupt = match_validation_face_slots(corrupted, gt_subset, max_faces=4)
+                self.assertGreater(nmes_corrupt[0], 0.5)
+                for s in range(1, n_faces):
+                    self.assertAlmostEqual(nmes_corrupt[s], 0.0, places=6)
+
+    def test_shared_corner0_tie_break_and_flip_corner_and_sticker_safety(self):
+        from train_mobilenetv3_cube_keypoints import (
+            augment_image_and_targets,
+            order_face_corners_cw_tl_norm,
+            sort_faces_deterministically,
+        )
+
+        # Two faces sharing EXACT corners_norm[0] = (0.45, 0.40) (mirroring 2,125 real manifest ties!)
+        f_top = FaceAnnotation([(0.45, 0.40), (0.55, 0.25), (0.70, 0.35), (0.60, 0.50)], 0.0, "white", ["white"] * 9)
+        f_bot = FaceAnnotation([(0.45, 0.40), (0.60, 0.50), (0.50, 0.70), (0.35, 0.60)], 0.0, "green", ["green"] * 9)
+        s_ab = sort_faces_deterministically([f_top, f_bot], max_faces=4)
+        s_ba = sort_faces_deterministically([f_bot, f_top], max_faces=4)
+        self.assertEqual([f.center_color for f in s_ab], [f.center_color for f in s_ba])
+        self.assertEqual(s_ab[0].center_color, "white")  # smaller centroid y
+
+        # Normalized TL anchor ordering is idempotent on non-square aspect ratios
+        raw_pts = [(0.45625, 0.40625), (0.503125, 0.352083), (0.61875, 0.452083), (0.589063, 0.522917)]
+        ord1 = order_face_corners_cw_tl_norm(raw_pts)
+        ord2 = order_face_corners_cw_tl_norm(ord1)
+        self.assertEqual(ord1, ord2)
+
+        # Force horizontal flip and confirm corners reorder cleanly AND stickers_9 cleared so colors never corrupt
+        img = np.full((64, 64, 3), 120, dtype=np.float32)
+        aug_cfg = {"brightness_range": [1.0, 1.0], "contrast_range": [1.0, 1.0], "blur_prob": 0.0, "shadow_prob": 0.0, "noise_std_range": [0.0, 0.0], "glare_prob": 0.0}
+        saw_flip = False
+        for sd in range(25):
+            _, out_faces, _ = augment_image_and_targets(img, [f_top], [0.45, 0.25, 0.70, 0.50], aug_cfg, random.Random(sd), np.random.default_rng(sd))
+            if out_faces[0].stickers_9 == []:
+                saw_flip = True
+                self.assertEqual(out_faces[0].corners_norm, order_face_corners_cw_tl_norm(out_faces[0].corners_norm))
+                break
+        self.assertTrue(saw_flip, "Expected horizontal flip to mask stickers_9 to []")
+
+    def test_preprocessing_and_freeze_backbone_contract_in_source(self):
+        import inspect
+        import train_mobilenetv3_cube_keypoints as tr
+
+        sig = inspect.signature(tr.build_cubeguide_multitask_model)
+        self.assertIn("include_preprocessing", sig.parameters)
+        self.assertIs(sig.parameters["include_preprocessing"].default, False)
+        self.assertIn("freeze_backbone", sig.parameters)
+        src = inspect.getsource(tr.build_cubeguide_multitask_model)
+        self.assertIn("include_preprocessing=include_preprocessing", src)
+        self.assertIn("Rescaling(scale=1.0 / 127.5, offset=-1.0", src)
+        self.assertIn("backbone.trainable = not freeze_backbone", src)
+
+    def test_loss_components_and_optimizer_update_tracking(self):
+        from train_mobilenetv3_cube_keypoints import (
+            OptimizerUpdateTracker,
+            compute_masked_losses_np,
+            encode_batch_targets_with_masks,
+        )
+
+        cfg = json.loads((REPO_ROOT / "ml" / "config" / "mobilenetv3_small_320_exp2.json").read_text(encoding="utf-8"))
+        rec = SampleRecord(
+            image_path="syn.png",
+            source_id="synthetic_procedural",
+            domain="synthetic_procedural",
+            split="train",
+            group_id="g0",
+            has_cube_bbox=True,
+            cube_bbox_norm=[0.1, 0.1, 0.9, 0.9],
+            has_face_corners=True,
+            has_sticker_labels=True,
+            faces=[self._face(0.2, 0.2, 0.8, 0.8, "red")],
+        )
+        t = encode_batch_targets_with_masks([rec], 4, 7, cfg)
+        pf = np.full((1, 4, 11), 0.5, dtype=np.float32)
+        pb = np.full((1, 5), 0.5, dtype=np.float32)
+        ps = np.zeros((1, 4, 9, 7), dtype=np.float32)
+        loss_d = compute_masked_losses_np(pf, pb, ps, t, cfg["loss_weights"])
+        for k in (
+            "face_presence_bce",
+            "face_corner_wing",
+            "face_occlusion_mse",
+            "face_landmark_conf_bce",
+            "cube_presence_bce",
+            "cube_bbox_l1",
+            "sticker_ce",
+            "face_loss",
+            "aux_loss",
+            "total_loss",
+        ):
+            self.assertIn(k, loss_d)
+            self.assertTrue(np.isfinite(loss_d[k]))
+
+        ut = OptimizerUpdateTracker()
+        ut.record_step(opt_it_before=0, opt_it_after=1, loss_scale_before=32768.0, loss_scale_after=32768.0, grad_norm=1.5, grads_finite=True)
+        ut.record_step(opt_it_before=1, opt_it_after=1, loss_scale_before=32768.0, loss_scale_after=16384.0, grad_norm=float("inf"), grads_finite=False)
+        ut.record_step(opt_it_before=1, opt_it_after=2, loss_scale_before=16384.0, loss_scale_after=16384.0, grad_norm=0.8, grads_finite=True)
+        s = ut.summary()
+        self.assertEqual(s["attempted_batches"], 3)
+        self.assertEqual(s["applied_updates"], 2)
+        self.assertEqual(s["skipped_updates"], 1)
+        self.assertEqual(s["non_finite_grad_batches"], 1)
+        self.assertEqual(s["loss_scale_changes"], 1)
+
+    def test_exp2_isolation_and_exp1_resume_guard(self):
+        from train_mobilenetv3_cube_keypoints import validate_resume_compatibility
+
+        exp1_cfg = json.loads((REPO_ROOT / "ml" / "config" / "mobilenetv3_small_320.json").read_text(encoding="utf-8"))
+        exp2_cfg = json.loads((REPO_ROOT / "ml" / "config" / "mobilenetv3_small_320_exp2.json").read_text(encoding="utf-8"))
+
+        self.assertNotEqual(exp1_cfg["experiment_name"], exp2_cfg["experiment_name"])
+        self.assertIs(exp2_cfg["include_preprocessing"], False)
+        self.assertIs(exp2_cfg["freeze_backbone"], True)
+        self.assertNotEqual(exp2_cfg["checkpoint_subdir"], "checkpoints")
+        self.assertLessEqual(exp2_cfg["epochs"], 10)  # controlled run, NOT 60!
+        self.assertIn("include_preprocessing", exp2_cfg)
+
+        # Attempting to resume Exp 1 state inside Exp 2 MUST raise RuntimeError
+        exp1_state = {"config": exp1_cfg}
+        with self.assertRaisesRegex(RuntimeError, "Experiment"):
+            validate_resume_compatibility(exp1_state, exp2_cfg)
+        # Matching Exp 2 state succeeds
+        validate_resume_compatibility({"config": exp2_cfg}, exp2_cfg)
+
+
+class TestExpandedDatasetAndExp3Contract(unittest.TestCase):
+    """Validates Phase 2 expanded multi-orientation dataset and Phase 3/4 ONNX contract parity."""
+
+    def test_exp3_config_and_kotlin_onnx_detector_contract_parity(self):
+        cfg = json.loads(
+            (REPO_ROOT / "ml" / "config" / "mobilenetv3_small_320_exp3_expanded_v2.json").read_text(encoding="utf-8")
+        )
+        self.assertIs(cfg["include_preprocessing"], False)
+        self.assertEqual(cfg["input_size"], 320)
+        self.assertEqual(cfg["max_faces"], 4)
+        self.assertEqual(cfg["export"]["model_asset_path"], "models/cubeguide_mbv3_small_320_fp32.onnx")
+
+        kt = (
+            REPO_ROOT / "app/src/main/kotlin/com/cubeguide/app/vision/hybrid/OnnxMobileNetV3FaceDetector.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("models/cubeguide_mbv3_small_320_fp32.onnx", kt)
+        self.assertIn("MobileNetV3KeypointDecoder.STRIDE", kt)
+
+    def test_expanded_manifest_v2_preserves_project_test_and_zero_leakage(self):
+        inv_path = REPO_ROOT / "ml" / "data" / "expanded_dataset_inventory.json"
+        if not inv_path.is_file():
+            self.skipTest("Expanded inventory not generated yet")
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        self.assertEqual(inv["base_manifest"]["records"], 19485)
+        self.assertEqual(inv["base_manifest"]["preserved_project_test_records"], 1577)
+        self.assertGreater(inv["expanded_manifest"]["records"], 21000)
+        self.assertEqual(inv["usable_raw_dataset_count"], 8)
+        self.assertEqual(inv["integrity"]["group_leaks"], 0)
+        self.assertEqual(inv["integrity"]["sha256_leaks"], 0)
+        self.assertEqual(inv["integrity"]["hex_dhash_leaks"], 0)
+        self.assertEqual(inv["integrity"]["bop_scene_leaks"], 0)
+        self.assertEqual(inv["integrity"]["stem_leaks"], 0)
+        self.assertEqual(inv["completeness"]["missing_files"], 0)
 
 
 if __name__ == "__main__":

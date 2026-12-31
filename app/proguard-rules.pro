@@ -13,6 +13,10 @@
 -keep class org.opencv.** { *; }
 -dontwarn org.opencv.**
 
+# Keep ONNX Runtime JNI bindings
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
 # Keep Kotlinx Serialization models
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt

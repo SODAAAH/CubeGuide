@@ -56,8 +56,9 @@ class FullFrameCubeLocator {
         val rh = ry1 - ry0
         if (rw < 48 || rh < 48) return emptyList()
 
-        // Multi-scale step: downsample large full frames 2x for ~4 ms speed; keep 1x on tight tracking ROIs
-        val step = if (rw >= 320 || rh >= 320) 2 else 1
+        // Multi-scale step anchored to frame dimensions (unless ROI is genuinely tiny <180px)
+        // so switching from full-frame search to ROI tracking never jumps downsampling scale mid-hold.
+        val step = if ((frame.width >= 320 || frame.height >= 320) && (rw >= 180 || rh >= 180)) 2 else 1
         val sw = rw / step
         val sh = rh / step
         if (sw < 24 || sh < 24) return emptyList()
@@ -738,7 +739,8 @@ class FullFrameCubeScanner(
         nowMs: Long,
         previewWidth: Int = 0,
         previewHeight: Int = 0,
-        maxCandidates: Int = 8
+        maxCandidates: Int = 8,
+        hintSearchRect: PixelRect? = null
     ): ScanFrameFeedback {
         val t0 = System.nanoTime()
         val w = frame.width
@@ -751,14 +753,37 @@ class FullFrameCubeScanner(
         val fullRect = visibleBounds?.toPixelRect(w, h) ?: PixelRect(0, 0, w, h)
 
         val plan = tracker.nextSearchPlan(w, h, visibleBounds, nowMs)
+        val initialSearchRect = if (plan.isFullFrame && hintSearchRect != null) hintSearchRect else plan.searchRoi
         var rawCandidates = locator.findCandidates(
             frame = frame,
-            searchRect = plan.searchRoi,
+            searchRect = initialSearchRect,
             maxCandidates = maxCandidates,
             tracker = tracker,
             nowMs = nowMs
         )
-        var usedRoi = !plan.isFullFrame
+        var usedRoi = !plan.isFullFrame || (hintSearchRect != null && initialSearchRect != fullRect)
+        // Mirror CubeFaceAnalyzer anti-flicker lock: include motion-predicted quad as a live-verified
+        // candidate (every pixel still strictly passes Gates 1-4 so blank walls/removed cubes fail instantly).
+        val predicted = plan.predictedCorners
+        if (plan.mode == QuadTrackerMode.TRACKING && predicted != null && predicted.size == 4) {
+            val predSide = ProjectiveTransform.averageSideLength(predicted).coerceAtLeast(1.0)
+            val alreadyNear = rawCandidates.any { cand ->
+                val aligned = ProjectiveTransform.orderQuadClockwise(cand.corners, predicted)
+                var maxD = 0.0
+                for (i in 0 until 4) {
+                    val d = hypot(aligned[i].x - predicted[i].x, aligned[i].y - predicted[i].y)
+                    if (d > maxD) maxD = d
+                }
+                maxD < predSide * 0.045
+            }
+            if (!alreadyNear) {
+                rawCandidates = rawCandidates + RawQuadCandidate(
+                    corners = predicted,
+                    priorScore = 1.20,
+                    source = "tracker-predicted"
+                )
+            }
+        }
         var faceCandidates = buildFaceCandidates(frame, rawCandidates, visibleBounds)
 
         if (usedRoi && (faceCandidates.isEmpty() || faceCandidates.none { c ->

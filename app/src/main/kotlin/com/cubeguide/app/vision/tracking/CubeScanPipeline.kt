@@ -490,6 +490,7 @@ class CubeScanPipeline(
         var activeNewFaceHold = 0f
         var activeNewFaceSteady = false
         var activeNewFaceQuad: QuadGeometry? = null
+        var activeNewFaceConfReport: RecognitionConfidenceReport? = null
 
         var matchedAlreadyScannedSlot: Int? = null
         var lowConfMessage: String? = null
@@ -646,6 +647,7 @@ class CubeScanPipeline(
                             activeNewFaceHold = holdProg
                             activeNewFaceSteady = isSteady
                             activeNewFaceQuad = cand.quad
+                            activeNewFaceConfReport = confReport
                         }
                         val st = when {
                             holdProg >= 0.45f -> FaceOverlayStatus.READY
@@ -710,7 +712,8 @@ class CubeScanPipeline(
                 trackedFaces = overlays,
                 newlyCapturedFaces = newlyCaptured,
                 registeredFacesSnapshot = allRecords,
-                rescanningSlotId = registry.rescanTargetId
+                rescanningSlotId = registry.rescanTargetId,
+                confidenceReport = activeNewFaceConfReport
             )
         }
 
@@ -770,7 +773,8 @@ class CubeScanPipeline(
                 isUsingRoiTracking = isUsingRoiTracking,
                 trackedFaces = overlays,
                 registeredFacesSnapshot = allRecords,
-                rescanningSlotId = registry.rescanTargetId
+                rescanningSlotId = registry.rescanTargetId,
+                confidenceReport = activeNewFaceConfReport
             )
         }
 
@@ -1922,8 +1926,8 @@ class CubeScanPipeline(
                             lVals[count] = lab.l
                             aVals[count] = lab.a
                             bVals[count] = lab.b
-                            val pureBlowout = pr >= 249 && pg >= 249 && pb >= 249
-                            val channelClip = (pr >= 253 || pg >= 253 || pb >= 253) && lab.l >= 93.0 && lab.chroma < 14.0
+                            val pureBlowout = pr >= 254 && pg >= 254 && pb >= 254
+                            val channelClip = (pr >= 255 || pg >= 255 || pb >= 255) && lab.l >= 97.5 && lab.chroma < 10.0
                             if (pureBlowout || channelClip) {
                                 isGlarePixel[count] = true
                                 glareCount++

@@ -123,8 +123,8 @@ android {
   }
 
   androidResources {
-    // Required so context.assets.openFd() can memory-map bundled .tflite models directly
-    noCompress += "tflite"
+    // Required so native loaders / openFd() can memory-map bundled ML models directly
+    noCompress += listOf("tflite", "onnx")
   }
 
   testOptions {
@@ -169,6 +169,9 @@ dependencies {
 
   // Computer Vision (OpenCV 4.12.0, Apache-2.0)
   implementation(libs.opencv.android)
+
+  // Stage-0 Whole-Cube ROI Detector runtime (ONNX Runtime Android, MIT)
+  implementation(libs.onnxruntime.android)
 
   // Local Preferences Persistence
   implementation(libs.androidx.datastore.preferences)
