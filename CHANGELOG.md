@@ -2,6 +2,21 @@
 
 All notable changes to CubeGuide are documented here, reconstructed strictly from Git history, published GitHub releases, and verified local source. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] — 2027-01-01
+
+### Fixed
+- **Back-face detection & automatic orientation reacquisition (`CubeOrientation`, `OrientationGuidanceMachine`, `ArCubeTracker`, `MoveVerificationMachine`)**: Re-enabled hysteresis-protected 24-orientation reacquisition (`220 ms` settle window) during live AR solving so turning the cube around to show a back face (`B`, `B'`, `B2`) updates the active orientation, remaps the move to the visible front face, and restores the live AR arrow. Added multi-face adjacent observation extraction, deterministic tie-breaking for solid/symmetric faces, overlap-gated corner ordering, and optical-flow/quaternion resets when the front center color changes.
+- **Physical move verification & automatic step progression (`MoveVerificationMachine`, `SolveProgressionController`, `AppViewModel`)**: Resolved `F`/`F'`/`F2` vs whole-cube `Z`-roll aliasing so turning a front (or turned-around back) face verifies instead of being mistaken for a cube rotation. Added `VerificationPhase` lifecycle states with clear concise HUD messages, explicit `NOT_OBSERVABLE` prompting when a move causes no visible change from the current angle, and full move verification in Manual mode (`"Move verified — tap Next to continue"`). Added monotonic `stepGeneration` concurrency guards so duplicate frames, restarts, step-backs, replans, and delayed callbacks cannot skip steps or double-complete the final move.
+- **PnP candidate fallback & stale AR arrow suppression (`ArCubeTracker`, `CurvedArrowOverlayRenderer`, `ArSolvingScreen`)**: Evaluated `SOLVEPNP_IPPE_SQUARE` across ranked candidates with a squareness bonus so a slightly rectangular cluster quad no longer hides crisp `9/9` cube matches (`PNP_REJECT` drops eliminated on emulator tests), relaxed calibrated confidence handling for verified `>= 8/9` matches, and cleared stale AR overlay projection matrices during tracking loss, reorientation, and step transitions.
+
+### Added
+- **Functional regression suites (`BackFaceReacquisitionAndAutoAdvanceTest`, `BackFaceAndAutoAdvanceInstrumentedTest`)**: 10 new JVM unit and pixel-only virtual-camera end-to-end tests plus 2 new Android 16 emulator native `ArCubeTracker` tests covering all 24 orientations, nonstandard color schemes, symmetric/solid back faces, `F` vs `Z`-roll, wrong moves, occlusion/blur, manual mode, concurrency guards, and 4-move back-face-to-solved auto-advance with zero manual Next taps.
+
+### Verified
+- Rust solver `--release` tests `8/8`, Kotlin JVM `135/135`, Android 16 emulator non-screenshot native tests `12/12` (`BackFaceAndAutoAdvance 2/2`, `NativeSolver 6/6`, `SimulatorAndBundledAi 4/4`), signed `v1.5.1` Release APKs (`versionCode = 7`, uncompressed `.onnx` assets). Automated validation used virtual-camera streams; physical handheld phone testing of `v1.5.1` remains pending.
+
+---
+
 ## [1.5.0] — 2027-01-01
 
 ### Added

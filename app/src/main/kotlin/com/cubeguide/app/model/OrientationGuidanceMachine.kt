@@ -119,7 +119,8 @@ class OrientationGuidanceMachine(
         canonicalState: CubeState,
         observedFront9: List<CubeColor>?,
         trackingStatus: TrackingStatus,
-        nowMs: Long
+        nowMs: Long,
+        secondaryObservedFaces: List<ObservedFaceReading> = emptyList()
     ): OrientationGuidanceSnapshot {
         lastCanonicalState = canonicalState
         if (state == OrientationGuidanceState.TARGET_ORIENTATION_REACHED) {
@@ -135,10 +136,13 @@ class OrientationGuidanceMachine(
             return buildSnapshot(canonicalState)
         }
 
-        val matches = CubeOrientation.matchFrontFace(canonicalState, observedFront9)
-        val best = matches.first()
-        val second = matches.getOrNull(1)
-        val isConfident = best.second >= 8 && (second == null || best.second > second.second)
+        val match = CubeOrientation.matchVisibleFaces(
+            expectedState = canonicalState,
+            observedFront9 = observedFront9,
+            secondaryFaces = secondaryObservedFaces,
+            preferredOrientation = currentOrientation
+        )
+        val isConfident = match.isConfident
 
         if (!isConfident) {
             clearPending()
@@ -149,7 +153,7 @@ class OrientationGuidanceMachine(
             return buildSnapshot(canonicalState)
         }
 
-        val observedOrient = best.first
+        val observedOrient = match.bestOrientation
 
         // Case A: Zero remaining steps (waiting to confirm user is holding the exact target orientation)
         if (plannedTurns.isEmpty()) {

@@ -1,6 +1,50 @@
 package com.cubeguide.app.model
 
 /**
+ * Relative direction of an adjacent visible cube face in upright camera space
+ * relative to the primary front-facing quad.
+ */
+enum class AdjacentFaceDirection(val viewFace: Face) {
+    UP(Face.U),
+    DOWN(Face.D),
+    LEFT(Face.L),
+    RIGHT(Face.R)
+}
+
+/**
+ * Color reading from a secondary visible cube face observed alongside the primary face.
+ */
+data class ObservedFaceReading(
+    val colors9: List<CubeColor>,
+    val directionFromPrimary: AdjacentFaceDirection
+)
+
+/**
+ * Structured result of matching one or more visible physical faces against all 24 rigid
+ * whole-cube orientations of an expected logical cube state.
+ */
+data class OrientationMatchResult(
+    val bestOrientation: CubeOrientation,
+    val primaryScore: Int,
+    val secondaryScore: Int,
+    val totalScore: Int,
+    val maxPossibleScore: Int,
+    val isUniqueBest: Boolean,
+    val tiedOrientations: List<CubeOrientation>,
+    val allTiesShareFrontFace: Boolean
+) {
+    /**
+     * Confident orientation match:
+     *  - Primary face matches at least 8/9 (or 7/9 when reinforced by a matching secondary face), AND
+     *  - Either uniquely determines the exact 3D orientation, OR all tied orientations expose the
+     *    exact same physical front face (e.g. a solid or rotationally symmetric face).
+     */
+    val isConfident: Boolean
+        get() = (primaryScore >= 8 || (primaryScore >= 7 && secondaryScore >= 7)) &&
+            (isUniqueBest || allTiesShareFrontFace)
+}
+
+/**
  * The six elementary 90° whole-cube rigid rotations expressed from the user's physical viewpoint.
  * Every single step rotates the entire cube by strictly 90° (never a combined 180° flip).
  */
@@ -184,6 +228,150 @@ data class CubeOrientation(
                 }
                 orient to matches
             }.sortedByDescending { it.second }
+        }
+
+        /**
+         * Scores the primary observed front face PLUS any secondary adjacent visible faces against
+         * all 24 rigid rotations of `expectedState`.
+         *
+         * Handles:
+         * - Full 24-orientation matching for arbitrary (including nonstandard) color schemes.
+         * - Multi-face disambiguation of solid or rotationally symmetric faces (e.g. solved Back face).
+         * - Deterministic tie-breaking via `preferredOrientation` when all tied orientations share the
+         *   same physical front face (preferring unchanged grip -> preserved top face -> minimum turns).
+         */
+        fun matchVisibleFaces(
+            expectedState: CubeState,
+            observedFront9: List<CubeColor>,
+            secondaryFaces: List<ObservedFaceReading> = emptyList(),
+            preferredOrientation: CubeOrientation? = null
+        ): OrientationMatchResult {
+            require(observedFront9.size == 9)
+            val validSecondaries = secondaryFaces.filter { it.colors9.size == 9 }
+
+            data class ScoredOri(
+                val ori: CubeOrientation,
+                val primary: Int,
+                val secondary: Int,
+                val centerBonus: Int
+            ) {
+                val total: Int get() = primary + secondary
+                val rankScore: Int get() = primary * 100 + secondary * 100 + centerBonus * 35
+            }
+
+            val scored = ALL_24.map { orient ->
+                val rotated = orient.applyToState(expectedState)
+                val front = rotated.faceStickers(Face.F)
+                var pMatches = 0
+                for (i in 0 until 9) {
+                    if (front[i] == observedFront9[i]) pMatches++
+                }
+                var sMatches = 0
+                var cBonus = 0
+                for (sec in validSecondaries) {
+                    val expectedSec = rotated.faceStickers(sec.directionFromPrimary.viewFace)
+                    if (expectedSec[4] == sec.colors9[4]) cBonus += 1
+                    sMatches += bestInPlaneRotationMatchCount(expectedSec, sec.colors9)
+                }
+                ScoredOri(orient, pMatches, sMatches, cBonus)
+            }
+
+            val maxRank = scored.maxOf { it.rankScore }
+            val topGroup = scored.filter { it.rankScore == maxRank }
+            val tiedOrientations = topGroup.map { it.ori }
+            val chosenOri = selectBestOrientationFromTies(tiedOrientations, preferredOrientation)
+            val chosen = topGroup.first { it.ori.id == chosenOri.id }
+            val sameFront = tiedOrientations.map { it.frontFace }.distinct().size == 1
+
+            return OrientationMatchResult(
+                bestOrientation = chosen.ori,
+                primaryScore = chosen.primary,
+                secondaryScore = chosen.secondary,
+                totalScore = chosen.total,
+                maxPossibleScore = 9 * (1 + validSecondaries.size),
+                isUniqueBest = topGroup.size == 1,
+                tiedOrientations = tiedOrientations,
+                allTiesShareFrontFace = sameFront
+            )
+        }
+
+        /**
+         * Deterministically selects the most physically plausible orientation among equally-scoring
+         * candidates (for example, 4-way symmetric solid faces):
+         *  1. Keep `preferred` if it is already in `candidates`.
+         *  2. Prefer preserving `preferred.upFace` (natural horizontal turnaround without rolling).
+         *  3. Prefer minimum quarter-turn distance from `preferred`.
+         */
+        fun selectBestOrientationFromTies(
+            candidates: List<CubeOrientation>,
+            preferred: CubeOrientation?
+        ): CubeOrientation {
+            require(candidates.isNotEmpty())
+            if (candidates.size == 1 || preferred == null) return candidates.first()
+            candidates.firstOrNull { it.id == preferred.id }?.let { return it }
+            candidates.firstOrNull { it.upFace == preferred.upFace }?.let { return it }
+            return candidates.minBy { cand ->
+                val path = shortestQuarterTurnPath(preferred, cand)
+                val zCount = path.count { it == WholeCubeQuarterTurn.Z_CW || it == WholeCubeQuarterTurn.Z_CCW }
+                path.size * 10 + zCount
+            }
+        }
+
+        /**
+         * Returns true if applying `canonicalMove` to `canonicalState` produces at least one
+         * observable sticker change on the currently viewed front face or any secondary visible face.
+         */
+        fun isMoveObservableFromView(
+            canonicalState: CubeState,
+            canonicalMove: CubeMove,
+            orientation: CubeOrientation,
+            visibleSecondaryDirections: Collection<AdjacentFaceDirection> = emptyList()
+        ): Boolean {
+            val viewBefore = orientation.applyToState(canonicalState)
+            val viewAfter = orientation.applyToState(canonicalState.applyMove(canonicalMove))
+            val beforeF = viewBefore.faceStickers(Face.F)
+            val afterF = viewAfter.faceStickers(Face.F)
+            for (i in 0 until 9) {
+                if (beforeF[i] != afterF[i]) return true
+            }
+            for (dir in visibleSecondaryDirections) {
+                val b = viewBefore.faceStickers(dir.viewFace)
+                val a = viewAfter.faceStickers(dir.viewFace)
+                for (i in 0 until 9) {
+                    if (b[i] != a[i]) return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Counts the maximum sticker overlap between two 3x3 face arrays over all 4 in-plane
+         * 90° rotations (center index 4 is invariant).
+         */
+        internal fun bestInPlaneRotationMatchCount(
+            expected9: List<CubeColor>,
+            observed9: List<CubeColor>
+        ): Int {
+            var best = 0
+            // 0°
+            var m0 = 0
+            for (i in 0 until 9) if (expected9[i] == observed9[i]) m0++
+            if (m0 > best) best = m0
+            // 90° CW: rot[i] = obs[CW_MAP[i]]
+            val cw = intArrayOf(6, 3, 0, 7, 4, 1, 8, 5, 2)
+            var m1 = 0
+            for (i in 0 until 9) if (expected9[i] == observed9[cw[i]]) m1++
+            if (m1 > best) best = m1
+            // 180°
+            var m2 = 0
+            for (i in 0 until 9) if (expected9[i] == observed9[8 - i]) m2++
+            if (m2 > best) best = m2
+            // 270° CW (90° CCW)
+            val ccw = intArrayOf(2, 5, 8, 1, 4, 7, 0, 3, 6)
+            var m3 = 0
+            for (i in 0 until 9) if (expected9[i] == observed9[ccw[i]]) m3++
+            if (m3 > best) best = m3
+            return best
         }
 
         private fun compose(outer: IntArray, inner: IntArray): IntArray {

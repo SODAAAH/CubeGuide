@@ -137,6 +137,7 @@ import com.cubeguide.app.vision.tracking.ArCubeTracker
 import com.cubeguide.app.vision.tracking.CameraIntrinsics
 import com.cubeguide.app.vision.tracking.TrackedCubePose
 import com.cubeguide.app.vision.tracking.TrackingStatus
+import com.cubeguide.app.vision.tracking.VerificationPhase
 import com.cubeguide.app.vision.tracking.VerificationState
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -304,9 +305,24 @@ fun ArSolvingScreen(
         viewAnglesTrigger = viewResetCounter to targetAngles
     }
 
-    LaunchedEffect(isTrackingLocked, state.isPaused, state.showOrientationAssistant) {
-        if (!isTrackingLocked) {
-            arOverlayRenderer.trackingLocked = false
+    val showCameraFaceArrow = UnifiedMoveInstruction.shouldShowCameraFaceArrow(
+        isTrackingLocked = isTrackingLocked,
+        isHiddenBackFace = activeInstruction.isHiddenBackFace,
+        activeOrientation = state.verification.activeOrientation,
+        observedOrientation = state.lastObservedOrientation
+    ) && state.verification.phase != VerificationPhase.REACQUIRING_ORIENTATION &&
+        state.verification.state != VerificationState.DESYNCHRONIZED
+
+    LaunchedEffect(
+        isTrackingLocked,
+        showCameraFaceArrow,
+        state.verification.activeOrientation.id,
+        state.stepGeneration,
+        state.isPaused,
+        state.showOrientationAssistant
+    ) {
+        if (!isTrackingLocked || (!showCameraFaceArrow && !state.showOrientationAssistant)) {
+            arOverlayRenderer.clearTrackedPose()
         }
     }
 
@@ -325,12 +341,6 @@ fun ArSolvingScreen(
         // =========================================================================
         // LAYER 1: Dominant Unobstructed Camera Preview (or Test Fixture Backdrop)
         // =========================================================================
-        val showCameraFaceArrow = UnifiedMoveInstruction.shouldShowCameraFaceArrow(
-            isTrackingLocked = isTrackingLocked,
-            isHiddenBackFace = activeInstruction.isHiddenBackFace,
-            activeOrientation = state.verification.activeOrientation,
-            observedOrientation = state.lastObservedOrientation
-        )
 
         if (isUsingDebugBackdrop) {
             Image(
@@ -399,6 +409,7 @@ fun ArSolvingScreen(
                                             st.trackingStatus == TrackingStatus.LOCKED_6DOF -> baseInt
                                             else -> baseInt.coerceAtLeast(66L)
                                         }
+                                        val frameStepGen = st.stepGeneration
                                         val pose = tracker.processFrame(
                                             image = imageProxy,
                                             rawIntrinsics = cameraIntrinsics,
@@ -406,13 +417,25 @@ fun ArSolvingScreen(
                                             colorProfile = latestProfile,
                                             targetMove = st.currentCanonicalMove,
                                             targetIntervalMs = intervalMs,
-                                            runtimeProfile = rProf
+                                            runtimeProfile = rProf,
+                                            stepGeneration = frameStepGen
                                         )
                                         if (pose != null && !isDisposed) {
+                                            val poseAlignedForArrow = if (st.showOrientationAssistant) {
+                                                pose.status == TrackingStatus.LOCKED_6DOF && rProf.enableLiveArOverlay
+                                            } else {
+                                                pose.status == TrackingStatus.LOCKED_6DOF &&
+                                                    rProf.enableLiveArOverlay &&
+                                                    !st.activeInstruction.isHiddenBackFace &&
+                                                    st.verification.phase != VerificationPhase.REACQUIRING_ORIENTATION &&
+                                                    st.verification.state != VerificationState.DESYNCHRONIZED &&
+                                                    (pose.orientationMatchScore < 8 ||
+                                                        pose.orientation24.id == st.verification.activeOrientation.id)
+                                            }
                                             arOverlayRenderer.updateTrackedPose(
                                                 mvMat = pose.glModelViewMatrix,
                                                 projMat = pose.glProjectionMatrix,
-                                                locked = pose.status == TrackingStatus.LOCKED_6DOF && rProf.enableLiveArOverlay
+                                                locked = poseAlignedForArrow
                                             )
                                             ContextCompat.getMainExecutor(ctx).execute {
                                                 if (!isDisposed) {
@@ -1338,16 +1361,30 @@ private fun ArReferenceBottomDock(
             }
         }
 
-        // Compact Bottom Verification Status Row (Section 11.7)
+        // Compact Bottom Verification Status Row (Section 9 concise state messages)
+        val verPhase = state.verification.phase
         val (statusDot, statusMsg) = when {
+            state.isAdvancingStep -> ext.success to "Loading next move"
             state.lastVerifiedNotice != null -> ext.success to state.lastVerifiedNotice
             state.isPaused -> ext.warning to "Guidance paused — tap Resume to continue"
             !isLiveCameraAvailable -> ext.warning to "3D guide active — tap Next after each turn"
-            state.verification.state == VerificationState.WRONG_MOVE -> ext.warning to "Wrong turn detected — undo or replan above"
-            state.verification.state == VerificationState.DESYNCHRONIZED -> ext.warning to "Tracking uncertain — check cube orientation"
-            instruction.isHiddenBackFace -> ext.warning to "Back face hidden — follow 3D cube and tap Next"
-            isTrackingLocked -> cs.primary to "Waiting for move verification..."
-            else -> ext.mutedText to "Tracking lost — follow 3D cube, then tap Next"
+            verPhase == VerificationPhase.MOVE_COMPLETE_MANUAL ->
+                ext.success to VerificationPhase.MOVE_COMPLETE_MANUAL.conciseStatusText
+            verPhase == VerificationPhase.MOVE_COMPLETE_AUTO || state.verification.state == VerificationState.CONFIRMED ->
+                ext.success to VerificationPhase.MOVE_COMPLETE_AUTO.conciseStatusText
+            state.verification.state == VerificationState.WRONG_MOVE ->
+                ext.warning to VerificationPhase.WRONG_MOVE_RETRY.conciseStatusText
+            verPhase == VerificationPhase.NOT_OBSERVABLE || instruction.isHiddenBackFace ->
+                ext.warning to VerificationPhase.NOT_OBSERVABLE.conciseStatusText
+            !isTrackingLocked ||
+                state.verification.state == VerificationState.TRACKING_LOST ||
+                verPhase == VerificationPhase.REACQUIRING_ORIENTATION ->
+                ext.mutedText to VerificationPhase.TRACKING_LOST.conciseStatusText
+            state.verification.state == VerificationState.DESYNCHRONIZED ->
+                ext.warning to VerificationPhase.DESYNCHRONIZED.conciseStatusText
+            verPhase == VerificationPhase.MOVEMENT_DETECTED || verPhase == VerificationPhase.VERIFYING_EXPECTED_STATE ->
+                cs.primary to verPhase.conciseStatusText
+            else -> cs.primary to VerificationPhase.WAITING_FOR_MOVE.conciseStatusText
         }
         Row(
             modifier = Modifier.fillMaxWidth(),

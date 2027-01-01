@@ -2,10 +2,12 @@ package com.cubeguide.app.vision.tracking
 
 import android.util.Log
 import androidx.camera.core.ImageProxy
+import com.cubeguide.app.model.AdjacentFaceDirection
 import com.cubeguide.app.model.CubeColor
 import com.cubeguide.app.model.CubeMove
 import com.cubeguide.app.model.CubeOrientation
 import com.cubeguide.app.model.CubeState
+import com.cubeguide.app.model.ObservedFaceReading
 import com.cubeguide.app.vision.camera.NormPoint
 import com.cubeguide.app.vision.camera.PixelRect
 import com.cubeguide.app.vision.camera.PreviewToAnalysisMapper
@@ -103,7 +105,9 @@ data class TrackedCubePose(
     val confidence: Float,
     val timestampMs: Long,
     val trackedQuadPreviewNorm: List<NormPoint>? = null,
-    val orientationMatchScore: Int = 0
+    val orientationMatchScore: Int = 0,
+    val secondaryObservedFaces: List<ObservedFaceReading> = emptyList(),
+    val stepGeneration: Long = -1L
 )
 
 /**
@@ -152,6 +156,7 @@ class ArCubeTracker(
     private var lastLogMs: Long = 0L
     private var prevQuadBounds: Rect? = null
     private var prevRawCorners: List<Pt2D>? = null
+    private var prevCenterColor: CubeColor? = null
     private var stableOrientation: CubeOrientation = CubeOrientation.IDENTITY
     private var candidateOrientation: CubeOrientation? = null
     private var candidateOrientationFrames: Int = 0
@@ -191,6 +196,7 @@ class ArCubeTracker(
         redetectScheduler.reset()
         prevQuadBounds = null
         prevRawCorners = null
+        prevCenterColor = null
         lastLockedMs = 0L
         stableOrientation = initialOrientation
         candidateOrientation = null
@@ -204,7 +210,8 @@ class ArCubeTracker(
         colorProfile: CalibratedColorProfile,
         targetMove: CubeMove? = null,
         targetIntervalMs: Long = 33L,
-        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null,
+        stepGeneration: Long = -1L
     ): TrackedCubePose? {
         if (isClosing) return null
         val nowMs = System.currentTimeMillis()
@@ -212,7 +219,7 @@ class ArCubeTracker(
 
         synchronized(nativeLock) {
             if (isClosing || matsReleased) return null
-            return processFrameLocked(image, rawIntrinsics, expectedState, colorProfile, targetMove, nowMs, runtimeProfile)
+            return processFrameLocked(image, rawIntrinsics, expectedState, colorProfile, targetMove, nowMs, runtimeProfile, stepGeneration)
         }
     }
 
@@ -223,18 +230,19 @@ class ArCubeTracker(
         colorProfile: CalibratedColorProfile,
         targetMove: CubeMove?,
         nowMs: Long,
-        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?,
+        stepGeneration: Long
     ): TrackedCubePose? {
         lastAnalyzedMs = nowMs
 
         if (!OpenCvInitializer.ensureInitialized() || isClosing) {
-            return lostPose(nowMs)
+            return lostPose(nowMs, stepGeneration)
         }
 
         val t0 = System.nanoTime()
         val step = if (image.width >= 960 || image.height >= 960) 2 else 1
-        val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return lostPose(nowMs)
-        return processRgbMatLocked(rgb, rawIntrinsics, expectedState, colorProfile, targetMove, nowMs, t0, runtimeProfile)
+        val rgb = yuvConverter.toUprightRgbMat(image, step = step) ?: return lostPose(nowMs, stepGeneration)
+        return processRgbMatLocked(rgb, rawIntrinsics, expectedState, colorProfile, targetMove, nowMs, t0, runtimeProfile, stepGeneration)
     }
 
     internal fun processRgbMat(
@@ -244,12 +252,13 @@ class ArCubeTracker(
         colorProfile: CalibratedColorProfile,
         targetMove: CubeMove? = null,
         nowMs: Long = System.currentTimeMillis(),
-        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile? = null,
+        stepGeneration: Long = -1L
     ): TrackedCubePose {
-        if (isClosing) return lostPose(nowMs)
+        if (isClosing) return lostPose(nowMs, stepGeneration)
         synchronized(nativeLock) {
             if (isClosing || matsReleased || !OpenCvInitializer.ensureInitialized()) {
-                return lostPose(nowMs)
+                return lostPose(nowMs, stepGeneration)
             }
             lastAnalyzedMs = nowMs
             return processRgbMatLocked(
@@ -260,10 +269,25 @@ class ArCubeTracker(
                 targetMove = targetMove,
                 nowMs = nowMs,
                 t0 = System.nanoTime(),
-                runtimeProfile = runtimeProfile
+                runtimeProfile = runtimeProfile,
+                stepGeneration = stepGeneration
             )
         }
     }
+
+    private data class EvaluatedCandidateFace(
+        val orderedPts: List<Pt2D>,
+        val centroidX: Double,
+        val centroidY: Double,
+        val colors: List<CubeColor>,
+        val isReliable: Boolean,
+        val compositeScore: Double,
+        val stateMatchCount: Int,
+        val scoreCurrent: Int,
+        val scoreNext: Int,
+        val confidentStickers: Int,
+        val maxGlare: Float
+    )
 
     private fun processRgbMatLocked(
         rgb: Mat,
@@ -273,12 +297,13 @@ class ArCubeTracker(
         targetMove: CubeMove?,
         nowMs: Long,
         t0: Long,
-        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?
+        runtimeProfile: com.cubeguide.app.system.AdaptiveRuntimeProfile?,
+        stepGeneration: Long
     ): TrackedCubePose {
-        if (rgb.empty()) return lostPose(nowMs)
+        if (rgb.empty()) return lostPose(nowMs, stepGeneration)
         val w = rgb.cols()
         val h = rgb.rows()
-        if (w < 120 || h < 120) return lostPose(nowMs)
+        if (w < 120 || h < 120) return lostPose(nowMs, stepGeneration)
 
         val intrinsics = rawIntrinsics?.scaledTo(w, h) ?: CameraIntrinsics.defaultFor(w, h)
         val previewIntrinsics = intrinsics.forFillCenterPreview(previewWidth, previewHeight)
@@ -453,92 +478,127 @@ class ArCubeTracker(
         var bestOrderedPts: List<Pt2D>? = null
         var bestObservedColors: List<CubeColor>? = null
         var bestObservedConfident = false
-        var bestRanked: List<Pair<CubeOrientation, Int>>? = null
         var bestCompositeScore = -1.0
         var bestStateMatchCount = 0
         var bestScoreCurrent = 0
         var bestScoreNext = 0
         var bestObsCodes = "-"
+        val evaluatedFaces = ArrayList<EvaluatedCandidateFace>(6)
 
         val warped = warpedFace ?: Mat(pSize, pSize, CvType.CV_8UC3).also { warpedFace = it }
         val blurred = blurredFace ?: Mat(pSize, pSize, CvType.CV_8UC3).also { blurredFace = it }
 
+        fun evaluateAndRecordCandidate(candRaw: List<Pt2D>, dst: MatOfPoint2f, checkNeighbors: Boolean) {
+            if (isClosing || rgb.empty() || candRaw.size != 4) return
+            // Only anchor corner ordering to prevRawCorners when the candidate significantly overlaps it;
+            // avoids locking corner indices across a 180° whole-cube turnaround or large pan.
+            val orderRef = prevRawCorners?.takeIf {
+                ProjectiveTransform.quadBoundsOverlapRatio(candRaw, it) > 0.45
+            }
+            val ordered = ProjectiveTransform.orderQuadClockwise(candRaw, referencePrev = orderRef)
+            val srcMat = MatOfPoint2f(*Array(4) { i -> Point(ordered[i].x, ordered[i].y) })
+            val hMat = Imgproc.getPerspectiveTransform(srcMat, dst)
+            Imgproc.warpPerspective(rgb, warped, hMat, Size(pSize.toDouble(), pSize.toDouble()))
+            srcMat.release(); hMat.release()
+
+            if (warped.empty()) return
+            Imgproc.medianBlur(warped, blurred, 3)
+            if (blurred.empty()) return
+            blurred.get(0, 0, patchBytes)
+
+            val quadGeo = QuadGeometry(ordered, ProjectiveTransform.isStrictlyConvexQuad(ordered), w, h)
+            val eval = gridVerifier.evaluateCandidateStatic(quadGeo, PatchRgb(pSize, pSize, patchBytes))
+            if (!eval.presenceOk || !eval.perspectiveUsable || !eval.grid.passed) return
+
+            // Exposure-compensated, confidence-aware classification so glare/blur/partial occlusion
+            // never fools MoveVerificationMachine into falsely advancing a move.
+            val compensatedLabs = IlluminationCompensator.compensateFaceTiles(eval.labTiles)
+            val calibratedClass = compensatedLabs.map { lab ->
+                colorProfile.classifySingleWithMetrics(lab)
+            }
+            val colors = calibratedClass.map { it.first }
+            val confidentStickers = calibratedClass.count { it.second <= 34.0 }
+            val maxGlare = eval.glareRatios.maxOrNull() ?: 0f
+
+            val currentMatch = CubeOrientation.matchVisibleFaces(
+                expectedState = expectedState,
+                observedFront9 = colors,
+                preferredOrientation = stableOrientation
+            )
+            val scoreCurrent = currentMatch.primaryScore
+            val scoreNext = expectedNextState?.let {
+                CubeOrientation.matchVisibleFaces(it, colors, preferredOrientation = stableOrientation).primaryScore
+            } ?: 0
+
+            val strongKnownStateMatch =
+                (scoreCurrent == 9 || scoreNext == 9) ||
+                    ((scoreCurrent >= 8 || scoreNext >= 8) && confidentStickers >= 6 && maxGlare <= 0.72f)
+            val isObservationReliable =
+                strongKnownStateMatch ||
+                    (eval.gate4Ok && confidentStickers >= 7) ||
+                    (confidentStickers >= 8 && maxGlare <= 0.68f)
+
+            var scoreNeighbor = 0
+            if (checkNeighbors && max(scoreCurrent, scoreNext) < 7 && isObservationReliable) {
+                for (m in CubeMove.ALL_18) {
+                    if (m == targetMove) continue
+                    val altScore = CubeOrientation.matchFrontFace(expectedState.applyMove(m), colors)
+                        .firstOrNull()?.second ?: 0
+                    if (altScore > scoreNeighbor) scoreNeighbor = altScore
+                    if (scoreNeighbor == 9) break
+                }
+            }
+            val stateMatch = max(max(scoreCurrent, scoreNext), scoreNeighbor)
+            val edge0 = kotlin.math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+            val edge1 = kotlin.math.hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
+            val edge2 = kotlin.math.hypot(ordered[3].x - ordered[2].x, ordered[3].y - ordered[2].y)
+            val edge3 = kotlin.math.hypot(ordered[0].x - ordered[3].x, ordered[0].y - ordered[3].y)
+            val maxEdge = max(max(edge0, edge1), max(edge2, edge3)).coerceAtLeast(1.0)
+            val minEdge = min(min(edge0, edge1), min(edge2, edge3))
+            val squarenessBonus = (minEdge / maxEdge) * 4.0
+            val composite = stateMatch * 10.0 + eval.grid.validBoundaries * 1.5 + squarenessBonus - eval.grid.meanCoreLabStd
+            val cx = ordered.sumOf { it.x } * 0.25
+            val cy = ordered.sumOf { it.y } * 0.25
+            evaluatedFaces.add(
+                EvaluatedCandidateFace(
+                    orderedPts = ordered,
+                    centroidX = cx,
+                    centroidY = cy,
+                    colors = colors,
+                    isReliable = isObservationReliable,
+                    compositeScore = composite,
+                    stateMatchCount = stateMatch,
+                    scoreCurrent = scoreCurrent,
+                    scoreNext = scoreNext,
+                    confidentStickers = confidentStickers,
+                    maxGlare = maxGlare
+                )
+            )
+            if (composite > bestCompositeScore) {
+                bestCompositeScore = composite
+                bestOrderedPts = ordered
+                bestObservedColors = if (isObservationReliable) colors else null
+                bestObservedConfident = isObservationReliable
+                bestStateMatchCount = stateMatch
+                bestScoreCurrent = scoreCurrent
+                bestScoreNext = scoreNext
+                bestObsCodes = colors.joinToString("") { it.name.first().toString() }
+                lastConfidentStickers = confidentStickers
+                lastMaxGlare = maxGlare
+            }
+        }
+
         try {
             for (candRaw in rawCandidates) {
                 if (isClosing || rgb.empty()) break
-                val ordered = ProjectiveTransform.orderQuadClockwise(candRaw, referencePrev = prevRawCorners)
-                val srcMat = MatOfPoint2f(*Array(4) { i -> Point(ordered[i].x, ordered[i].y) })
-                val hMat = Imgproc.getPerspectiveTransform(srcMat, dstMat)
-                Imgproc.warpPerspective(rgb, warped, hMat, Size(pSize.toDouble(), pSize.toDouble()))
-                srcMat.release(); hMat.release()
-
-                if (warped.empty()) continue
-                Imgproc.medianBlur(warped, blurred, 3)
-                if (blurred.empty()) continue
-                blurred.get(0, 0, patchBytes)
-
-                val quadGeo = QuadGeometry(ordered, ProjectiveTransform.isStrictlyConvexQuad(ordered), w, h)
-                val eval = gridVerifier.evaluateCandidateStatic(quadGeo, PatchRgb(pSize, pSize, patchBytes))
-                if (!eval.presenceOk || !eval.perspectiveUsable || !eval.grid.passed) continue
-
-                // Use exposure-compensated, confidence-aware classification so glare/blur/partial occlusion
-                // NEVER fools MoveVerificationMachine into falsely advancing a move!
-                val compensatedLabs = IlluminationCompensator.compensateFaceTiles(eval.labTiles)
-                val calibratedClass = compensatedLabs.map { lab ->
-                    colorProfile.classifySingleWithMetrics(lab)
-                }
-                val colors = calibratedClass.map { it.first }
-                val confidentStickers = calibratedClass.count { it.second <= 28.0 }
-                val maxGlare = eval.glareRatios.maxOrNull() ?: 0f
-
-                val rankedCurrent = CubeOrientation.matchFrontFace(expectedState, colors)
-                val scoreCurrent = rankedCurrent.firstOrNull()?.second ?: 0
-                val scoreNext = expectedNextState?.let {
-                    CubeOrientation.matchFrontFace(it, colors).firstOrNull()?.second ?: 0
-                } ?: 0
-
-                // An exact 9/9 match against the known S_t or S_{t+1} cannot arise from glare/noise;
-                // never discard it as obs=null (which previously stalled auto-advance on glossy cubes).
-                val exactKnownStateMatch = (scoreCurrent == 9 || scoreNext == 9)
-                val isObservationReliable =
-                    exactKnownStateMatch ||
-                        (eval.gate4Ok && confidentStickers >= 7) ||
-                        (confidentStickers >= 8 && maxGlare <= 0.65f)
-
-                // Also recognize 1-move wrong turns so MoveVerificationMachine can diagnose recovery cleanly
-                var scoreNeighbor = 0
-                if (max(scoreCurrent, scoreNext) < 7 && isObservationReliable) {
-                    for (m in CubeMove.ALL_18) {
-                        if (m == targetMove) continue
-                        val altScore = CubeOrientation.matchFrontFace(expectedState.applyMove(m), colors)
-                            .firstOrNull()?.second ?: 0
-                        if (altScore > scoreNeighbor) scoreNeighbor = altScore
-                        if (scoreNeighbor == 9) break
-                    }
-                }
-                val stateMatch = max(max(scoreCurrent, scoreNext), scoreNeighbor)
-                val composite = stateMatch * 10.0 + eval.grid.validBoundaries * 1.5 - eval.grid.meanCoreLabStd
-
-                if (composite > bestCompositeScore) {
-                    bestCompositeScore = composite
-                    bestOrderedPts = ordered
-                    bestObservedColors = if (isObservationReliable) colors else null
-                    bestObservedConfident = isObservationReliable
-                    bestRanked = rankedCurrent
-                    bestStateMatchCount = stateMatch
-                    bestScoreCurrent = scoreCurrent
-                    bestScoreNext = scoreNext
-                    bestObsCodes = colors.joinToString("") { it.name.first().toString() }
-                    lastConfidentStickers = confidentStickers
-                    lastMaxGlare = maxGlare
-                }
+                evaluateAndRecordCandidate(candRaw, dstMat, checkNeighbors = true)
             }
         } finally {
             dstMat.release()
         }
 
         if (bestOrderedPts == null || bestStateMatchCount < 4) {
-            // Fast-pan recovery: if locked ROI search missed the translated cube, retry full-frame once
+            // Fast-pan / back-face turnaround recovery: if locked ROI missed the rotated cube, retry full-frame once
             val fullFrameRect = Rect(0, 0, w, h)
             if (prevQuadBounds != null && searchRect != fullFrameRect) {
                 val retryCands = CubeFaceAnalyzer.detectCandidateFaceQuads(
@@ -553,45 +613,7 @@ class ArCubeTracker(
                 try {
                     for (rc in retryCands) {
                         if (isClosing || rgb.empty()) break
-                        val ordered = ProjectiveTransform.orderQuadClockwise(rc.corners, referencePrev = prevRawCorners)
-                        val srcMat = MatOfPoint2f(*Array(4) { i -> Point(ordered[i].x, ordered[i].y) })
-                        val hMat = Imgproc.getPerspectiveTransform(srcMat, retryDst)
-                        Imgproc.warpPerspective(rgb, warped, hMat, Size(pSize.toDouble(), pSize.toDouble()))
-                        srcMat.release(); hMat.release()
-                        if (warped.empty()) continue
-                        Imgproc.medianBlur(warped, blurred, 3)
-                        if (blurred.empty()) continue
-                        blurred.get(0, 0, patchBytes)
-                        val quadGeo = QuadGeometry(ordered, ProjectiveTransform.isStrictlyConvexQuad(ordered), w, h)
-                        val eval = gridVerifier.evaluateCandidateStatic(quadGeo, PatchRgb(pSize, pSize, patchBytes))
-                        if (!eval.presenceOk || !eval.perspectiveUsable || !eval.grid.passed) continue
-                        val compensatedLabs = IlluminationCompensator.compensateFaceTiles(eval.labTiles)
-                        val calibratedClass = compensatedLabs.map { lab -> colorProfile.classifySingleWithMetrics(lab) }
-                        val colors = calibratedClass.map { it.first }
-                        val confidentStickers = calibratedClass.count { it.second <= 28.0 }
-                        val maxGlare = eval.glareRatios.maxOrNull() ?: 0f
-                        val rankedCurrent = CubeOrientation.matchFrontFace(expectedState, colors)
-                        val scoreCurrent = rankedCurrent.firstOrNull()?.second ?: 0
-                        val scoreNext = expectedNextState?.let {
-                            CubeOrientation.matchFrontFace(it, colors).firstOrNull()?.second ?: 0
-                        } ?: 0
-                        val exactKnown = (scoreCurrent == 9 || scoreNext == 9)
-                        val reliable = exactKnown || (eval.gate4Ok && confidentStickers >= 7) || (confidentStickers >= 8 && maxGlare <= 0.65f)
-                        val stateMatch = max(scoreCurrent, scoreNext)
-                        val composite = stateMatch * 10.0 + eval.grid.validBoundaries * 1.5 - eval.grid.meanCoreLabStd
-                        if (composite > bestCompositeScore) {
-                            bestCompositeScore = composite
-                            bestOrderedPts = ordered
-                            bestObservedColors = if (reliable) colors else null
-                            bestObservedConfident = reliable
-                            bestRanked = rankedCurrent
-                            bestStateMatchCount = stateMatch
-                            bestScoreCurrent = scoreCurrent
-                            bestScoreNext = scoreNext
-                            bestObsCodes = colors.joinToString("") { it.name.first().toString() }
-                            lastConfidentStickers = confidentStickers
-                            lastMaxGlare = maxGlare
-                        }
+                        evaluateAndRecordCandidate(rc.corners, retryDst, checkNeighbors = false)
                     }
                 } finally {
                     retryDst.release()
@@ -599,16 +621,18 @@ class ArCubeTracker(
             }
         }
 
-        if (bestOrderedPts == null || bestStateMatchCount < 4) {
+        val primaryPts = bestOrderedPts
+        if (primaryPts == null || bestStateMatchCount < 4) {
             val lostElapsed = nowMs - lastLockedMs
             if (lostElapsed > LOSS_TIMEOUT_MS) {
                 prevQuadBounds = null
                 prevRawCorners = null
+                prevCenterColor = null
                 opticalFlowTracker.reset()
                 redetectScheduler.reset()
                 poseFilter.reset()
                 logTelemetry(nowMs, t0, "LOST", w, h, rawCandidates.size, bestStateMatchCount, Double.POSITIVE_INFINITY)
-                return lostPose(nowMs)
+                return lostPose(nowMs, stepGeneration)
             }
             return TrackedCubePose(
                 status = if (lastLockedMs > 0L) TrackingStatus.ACQUIRING else TrackingStatus.LOST_FALLBACK,
@@ -618,22 +642,123 @@ class ArCubeTracker(
                 observedFrontColors = null,
                 reprojectionErrorPx = Double.POSITIVE_INFINITY,
                 confidence = 0.25f,
-                timestampMs = nowMs
+                timestampMs = nowMs,
+                stepGeneration = stepGeneration
             )
         }
 
-        val fullQuad = Array(4) { i -> Point(bestOrderedPts[i].x, bestOrderedPts[i].y) }
-        val poseResult = solvePlanarIppeSquare(fullQuad, intrinsics, poseFilter.lastQuaternion)
-        if (poseResult == null) {
-            logTelemetry(nowMs, t0, "PNP_NULL", w, h, rawCandidates.size, bestStateMatchCount, Double.POSITIVE_INFINITY)
-            return lostPose(nowMs)
+        // Evaluate PnP across top-ranked candidates so a loose cluster quad with slightly elevated
+        // reprojection error never shadows a crisp square quad in the same frame!
+        val rankedCandidates = evaluatedFaces
+            .filter { it.stateMatchCount >= 4 }
+            .sortedByDescending { it.compositeScore }
+
+        var chosenFace: EvaluatedCandidateFace? = null
+        var chosenPose: Triple<DoubleArray, Quat, Double>? = null
+        var chosenFaceCenterChanged = false
+        var fallbackCandidate: EvaluatedCandidateFace? = null
+        var fallbackPose: Triple<DoubleArray, Quat, Double>? = null
+        var fallbackCenterChanged = false
+        var bestRejectedErr = Double.POSITIVE_INFINITY
+        var bestRejectedZ = 0.0
+
+        for (cand in rankedCandidates) {
+            val candCenter = if (cand.isReliable) cand.colors[4] else null
+            val candCenterChanged = candCenter != null && prevCenterColor != null && candCenter != prevCenterColor
+            val priorForCand = if (candCenterChanged) null else poseFilter.lastQuaternion
+            val candQuad = Array(4) { i -> Point(cand.orderedPts[i].x, cand.orderedPts[i].y) }
+            val solved = solvePlanarIppeSquare(candQuad, intrinsics, priorForCand) ?: continue
+            val (tVec, _, err) = solved
+            if (tVec[2] !in 0.07..1.40) {
+                if (err < bestRejectedErr) {
+                    bestRejectedErr = err
+                    bestRejectedZ = tVec[2]
+                }
+                continue
+            }
+            if (err <= 12.0) {
+                chosenFace = cand
+                chosenPose = solved
+                chosenFaceCenterChanged = candCenterChanged
+                break
+            } else if (err <= 18.0 && cand.stateMatchCount >= 8 && fallbackPose == null) {
+                fallbackCandidate = cand
+                fallbackPose = solved
+                fallbackCenterChanged = candCenterChanged
+            } else if (err < bestRejectedErr) {
+                bestRejectedErr = err
+                bestRejectedZ = tVec[2]
+            }
         }
 
-        val (rawT, rawQ, reprojErr) = poseResult
-        if (reprojErr > 12.0 || rawT[2] !in 0.07..1.40) {
-            logTelemetry(nowMs, t0, "PNP_REJECT(z=${"%.2f".format(rawT[2])})", w, h, rawCandidates.size, bestStateMatchCount, reprojErr)
-            return lostPose(nowMs)
+        if (chosenFace == null && fallbackCandidate != null && fallbackPose != null) {
+            chosenFace = fallbackCandidate
+            chosenPose = fallbackPose
+            chosenFaceCenterChanged = fallbackCenterChanged
         }
+
+        if (chosenFace == null || chosenPose == null) {
+            val tag = if (bestRejectedErr.isFinite()) {
+                "PNP_REJECT(z=${"%.2f".format(bestRejectedZ)})"
+            } else {
+                "PNP_NULL"
+            }
+            logTelemetry(nowMs, t0, tag, w, h, rawCandidates.size, bestStateMatchCount, bestRejectedErr)
+            return lostPose(nowMs, stepGeneration)
+        }
+
+        val selectedFace = chosenFace
+        val selectedPts = selectedFace.orderedPts
+        val selectedCx = selectedFace.centroidX
+        val selectedCy = selectedFace.centroidY
+        val selectedObservedColors = if (selectedFace.isReliable) selectedFace.colors else null
+        val selectedCenterColor = selectedObservedColors?.getOrNull(4)
+        bestObservedConfident = selectedFace.isReliable
+        bestStateMatchCount = selectedFace.stateMatchCount
+        bestScoreCurrent = selectedFace.scoreCurrent
+        bestScoreNext = selectedFace.scoreNext
+        bestObsCodes = selectedFace.colors.joinToString("") { it.name.first().toString() }
+        lastConfidentStickers = selectedFace.confidentStickers
+        lastMaxGlare = selectedFace.maxGlare
+
+        // Extract optional non-overlapping secondary visible cube faces (zero extra inference!)
+        // to disambiguate rotationally symmetric faces and F-turns vs whole-cube Z-rolls.
+        val secondaryObservedFaces = ArrayList<ObservedFaceReading>(2)
+        if (selectedCenterColor != null && evaluatedFaces.size > 1) {
+            val usedDirs = HashSet<AdjacentFaceDirection>(2)
+            val usedCenters = HashSet<CubeColor>(3).apply { add(selectedCenterColor) }
+            for (cand in evaluatedFaces.sortedByDescending { it.compositeScore }) {
+                if (secondaryObservedFaces.size >= 2) break
+                if (!cand.isReliable) continue
+                val secCenter = cand.colors[4]
+                if (secCenter in usedCenters) continue
+                if (ProjectiveTransform.quadBoundsOverlapRatio(cand.orderedPts, selectedPts) >= 0.25) continue
+                val dx = cand.centroidX - selectedCx
+                val dy = cand.centroidY - selectedCy
+                val dir = if (abs(dx) >= abs(dy)) {
+                    if (dx > 0.0) AdjacentFaceDirection.RIGHT else AdjacentFaceDirection.LEFT
+                } else {
+                    if (dy < 0.0) AdjacentFaceDirection.UP else AdjacentFaceDirection.DOWN
+                }
+                if (dir !in usedDirs) {
+                    usedDirs.add(dir)
+                    usedCenters.add(secCenter)
+                    secondaryObservedFaces.add(ObservedFaceReading(cand.colors, dir))
+                }
+            }
+        }
+
+        // If the observed front face's center color switched (e.g. user rotated cube to expose back face),
+        // reset stale optical flow and PnP quaternion prior so the new face reacquires cleanly without lag.
+        if (chosenFaceCenterChanged) {
+            opticalFlowTracker.reset()
+            poseFilter.reset()
+            candidateOrientation = null
+            candidateOrientationFrames = 0
+        }
+
+        val fullQuad = Array(4) { i -> Point(selectedPts[i].x, selectedPts[i].y) }
+        val (rawT, rawQ, reprojErr) = chosenPose
 
         // Only persist tracking bounds & seed optical flow AFTER PnP succeeds with low reprojection error
         val minX = fullQuad.minOf { it.x }.toInt().coerceIn(0, w - 1)
@@ -641,9 +766,12 @@ class ArCubeTracker(
         val maxX = fullQuad.maxOf { it.x }.toInt().coerceIn(minX + 1, w)
         val maxY = fullQuad.maxOf { it.y }.toInt().coerceIn(minY + 1, h)
         prevQuadBounds = Rect(minX, minY, maxX - minX, maxY - minY)
-        prevRawCorners = bestOrderedPts
-        if (frameAction == com.cubeguide.app.vision.hybrid.HybridFrameAction.RUN_FULL_REDETECTION || !opticalFlowTracker.hasTrack()) {
-            opticalFlowTracker.seed(rgb, bestOrderedPts)
+        prevRawCorners = selectedPts
+        if (selectedCenterColor != null) {
+            prevCenterColor = selectedCenterColor
+        }
+        if (chosenFaceCenterChanged || frameAction == com.cubeguide.app.vision.hybrid.HybridFrameAction.RUN_FULL_REDETECTION || !opticalFlowTracker.hasTrack()) {
+            opticalFlowTracker.seed(rgb, selectedPts)
         }
 
         val (smoothT, smoothQ) = poseFilter.filter(
@@ -658,35 +786,69 @@ class ArCubeTracker(
         lastProjection = projGl
         lastLockedMs = nowMs
 
-        val observedColors = bestObservedColors
-        val ranked = bestRanked ?: emptyList()
-        val bestMatch = ranked.firstOrNull()
-        val secondMatch = ranked.getOrNull(1)
-        if (bestObservedConfident && bestMatch != null && bestMatch.second >= 7 &&
-            (secondMatch == null || bestMatch.second > secondMatch.second)
-        ) {
-            if (bestMatch.first.id == candidateOrientation?.id) {
-                candidateOrientationFrames++
-                if (candidateOrientationFrames >= 2) {
-                    stableOrientation = bestMatch.first
+        val observedColors = selectedObservedColors
+        var currentMatchScore = bestScoreCurrent
+        if (bestObservedConfident && observedColors != null) {
+            val multiCurrent = CubeOrientation.matchVisibleFaces(
+                expectedState = expectedState,
+                observedFront9 = observedColors,
+                secondaryFaces = secondaryObservedFaces,
+                preferredOrientation = stableOrientation
+            )
+            currentMatchScore = multiCurrent.primaryScore
+            val multiNext = expectedNextState?.let {
+                CubeOrientation.matchVisibleFaces(
+                    expectedState = it,
+                    observedFront9 = observedColors,
+                    secondaryFaces = secondaryObservedFaces,
+                    preferredOrientation = stableOrientation
+                )
+            }
+            val nextScoreNow = multiNext?.primaryScore ?: 0
+            bestScoreNext = max(bestScoreNext, nextScoreNow)
+
+            // Guard: when the user executes a Front-face turn (F/F'/F2), S_{t+1} upright matches
+            // while S_t rolled matches the same 9 front stickers; do not flip stableOrientation
+            // to a rolled S_t orientation when S_{t+1} matches upright in stableOrientation!
+            val remappedNow = targetMove?.let { stableOrientation.remapCanonicalMoveToView(it) }
+            val nextMatchesUprightFrontTurn =
+                remappedNow?.face == com.cubeguide.app.model.Face.F &&
+                    secondaryObservedFaces.isEmpty() &&
+                    expectedNextState != null &&
+                    stableOrientation.applyToState(expectedNextState).faceStickers(com.cubeguide.app.model.Face.F)
+                        .zip(observedColors).count { it.first == it.second } >= 8 &&
+                    stableOrientation.applyToState(expectedState).faceStickers(com.cubeguide.app.model.Face.F)
+                        .zip(observedColors).count { it.first == it.second } < 8
+
+            if (!nextMatchesUprightFrontTurn && multiCurrent.isConfident && multiCurrent.totalScore >= (multiNext?.totalScore ?: 0)) {
+                val matchedOri = multiCurrent.bestOrientation
+                if (secondaryObservedFaces.isNotEmpty() && multiCurrent.totalScore >= 15) {
+                    stableOrientation = matchedOri
+                    candidateOrientation = matchedOri
+                    candidateOrientationFrames = 2
+                } else if (matchedOri.id == candidateOrientation?.id) {
+                    candidateOrientationFrames++
+                    if (candidateOrientationFrames >= 2) {
+                        stableOrientation = matchedOri
+                    }
+                } else {
+                    candidateOrientation = matchedOri
+                    candidateOrientationFrames = 1
                 }
-            } else {
-                candidateOrientation = bestMatch.first
-                candidateOrientationFrames = 1
             }
         }
 
-        val previewNormQuad = bestOrderedPts.map { pt ->
+        val previewNormQuad = selectedPts.map { pt ->
             PreviewToAnalysisMapper.mapAnalysisPointToPreview(pt.x, pt.y, previewWidth, previewHeight, w, h)
         }
 
-        val conf = ((1.0 - reprojErr / 12.0).coerceIn(0.35, 1.0) *
+        val conf = ((1.0 - reprojErr / 18.0).coerceIn(0.35, 1.0) *
             ((bestStateMatchCount) / 9.0).coerceIn(0.5, 1.0)).toFloat()
 
         logTelemetry(
             nowMs,
             t0,
-            "LOCKED(z=${"%.2f".format(rawT[2])}m,obs=${if (observedColors != null) "OK" else "null"},cs=$lastConfidentStickers,g=${"%.2f".format(lastMaxGlare)},tiles=$bestObsCodes,sc=$bestScoreCurrent,nx=$bestScoreNext)",
+            "LOCKED(z=${"%.2f".format(rawT[2])}m,obs=${if (observedColors != null) "OK" else "null"},sec=${secondaryObservedFaces.size},cs=$lastConfidentStickers,g=${"%.2f".format(lastMaxGlare)},tiles=$bestObsCodes,sc=$currentMatchScore,nx=$bestScoreNext)",
             w,
             h,
             rawCandidates.size,
@@ -704,7 +866,9 @@ class ArCubeTracker(
             confidence = conf,
             timestampMs = nowMs,
             trackedQuadPreviewNorm = previewNormQuad,
-            orientationMatchScore = max(bestMatch?.second ?: 0, bestScoreNext)
+            orientationMatchScore = max(currentMatchScore, bestScoreNext),
+            secondaryObservedFaces = secondaryObservedFaces,
+            stepGeneration = stepGeneration
         )
     }
 
@@ -854,7 +1018,7 @@ class ArCubeTracker(
         }
     }
 
-    private fun lostPose(nowMs: Long): TrackedCubePose = TrackedCubePose(
+    private fun lostPose(nowMs: Long, stepGeneration: Long = -1L): TrackedCubePose = TrackedCubePose(
         status = TrackingStatus.LOST_FALLBACK,
         glModelViewMatrix = lastModelView.copyOf(),
         glProjectionMatrix = lastProjection.copyOf(),
@@ -862,7 +1026,8 @@ class ArCubeTracker(
         observedFrontColors = null,
         reprojectionErrorPx = Double.POSITIVE_INFINITY,
         confidence = 0f,
-        timestampMs = nowMs
+        timestampMs = nowMs,
+        stepGeneration = stepGeneration
     )
 
     fun release() {

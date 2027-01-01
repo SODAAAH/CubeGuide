@@ -141,12 +141,27 @@ class CurvedArrowOverlayRenderer(
         locked: Boolean
     ) {
         synchronized(poseLock) {
-            if (mvMat.size == 16 && projMat.size == 16) {
+            if (locked && mvMat.size == 16 && projMat.size == 16) {
                 System.arraycopy(mvMat, 0, modelViewMatrix, 0, 16)
                 System.arraycopy(projMat, 0, projectionMatrix, 0, 16)
                 hasValidMatrices = true
+                trackingLocked = true
+            } else {
+                trackingLocked = false
+                if (!locked) {
+                    // Never retain stale screen-space projection across tracking loss or orientation switch
+                    hasValidMatrices = false
+                    currentOpacity = 0f
+                }
             }
-            trackingLocked = locked
+        }
+    }
+
+    fun clearTrackedPose() {
+        synchronized(poseLock) {
+            trackingLocked = false
+            hasValidMatrices = false
+            currentOpacity = 0f
         }
     }
 
@@ -270,7 +285,10 @@ class CurvedArrowOverlayRenderer(
 
         val locked: Boolean
         synchronized(poseLock) {
-            if (!hasValidMatrices) return
+            if (!hasValidMatrices) {
+                currentOpacity = 0f
+                return
+            }
             System.arraycopy(modelViewMatrix, 0, drawMvMatrix, 0, 16)
             System.arraycopy(projectionMatrix, 0, drawProjMatrix, 0, 16)
             locked = trackingLocked

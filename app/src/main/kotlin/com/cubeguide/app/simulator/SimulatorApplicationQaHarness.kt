@@ -101,6 +101,19 @@ class PureKotlinMoveFrameObserver : RealMoveFrameObserver {
         expectedState: CubeState,
         profile: CalibratedColorProfile
     ): Pair<TrackingStatus, List<CubeColor>?> {
+        val (status, primary, _) = observeVisibleFaces(packet, expectedState, profile)
+        return status to primary
+    }
+
+    /**
+     * Extracts primary front-face stickers PLUS any non-overlapping secondary visible face
+     * purely from rendered pixels (for multi-face orientation reacquisition & move-verification E2E tests).
+     */
+    fun observeVisibleFaces(
+        packet: RgbFramePacket,
+        expectedState: CubeState,
+        profile: CalibratedColorProfile
+    ): Triple<TrackingStatus, List<CubeColor>?, List<com.cubeguide.app.model.ObservedFaceReading>> {
         val frame = packet.patch
         val rawQuads = locator.findCandidates(
             frame = frame,
@@ -109,8 +122,14 @@ class PureKotlinMoveFrameObserver : RealMoveFrameObserver {
             tracker = null,
             nowMs = packet.timestampMs
         )
-        var bestGrid = -1
-        var bestStickers: List<CubeColor>? = null
+        data class EvalQuad(
+            val corners: List<Pt2D>,
+            val cx: Double,
+            val cy: Double,
+            val colors: List<CubeColor>,
+            val score: Int
+        )
+        val valid = ArrayList<EvalQuad>(4)
         for (rq in rawQuads) {
             val ordered = ProjectiveTransform.orderQuadClockwise(rq.corners)
             if (!ProjectiveTransform.isStrictlyConvexQuad(ordered)) continue
@@ -122,20 +141,38 @@ class PureKotlinMoveFrameObserver : RealMoveFrameObserver {
                 frameHeight = frame.height
             )
             val eval = pipeline.evaluateCandidateStatic(quad, warped)
-            if (eval.presenceOk && eval.grid.passed && eval.gate4Ok && eval.grid.validBoundaries > bestGrid) {
+            if (eval.presenceOk && eval.grid.passed && eval.gate4Ok) {
                 val classifications = GlobalColorResolver.classifyFaceWithConfidence(eval.labTiles, profile)
                 val colors = classifications.mapNotNull { it.color }
                 if (colors.size == 9) {
-                    bestGrid = eval.grid.validBoundaries
-                    bestStickers = colors
+                    val cx = ordered.sumOf { it.x } * 0.25
+                    val cy = ordered.sumOf { it.y } * 0.25
+                    valid.add(EvalQuad(ordered, cx, cy, colors, eval.grid.validBoundaries))
                 }
             }
         }
-        return if (bestStickers != null) {
-            TrackingStatus.LOCKED_6DOF to bestStickers
-        } else {
-            TrackingStatus.LOST_FALLBACK to null
+        val best = valid.maxByOrNull { it.score } ?: return Triple(TrackingStatus.LOST_FALLBACK, null, emptyList())
+        val secondary = ArrayList<com.cubeguide.app.model.ObservedFaceReading>(2)
+        val usedCenters = hashSetOf(best.colors[4])
+        val usedDirs = HashSet<com.cubeguide.app.model.AdjacentFaceDirection>(2)
+        for (cand in valid.sortedByDescending { it.score }) {
+            if (secondary.size >= 2) break
+            if (cand.colors[4] in usedCenters) continue
+            if (ProjectiveTransform.quadBoundsOverlapRatio(cand.corners, best.corners) >= 0.25) continue
+            val dx = cand.cx - best.cx
+            val dy = cand.cy - best.cy
+            val dir = if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) {
+                if (dx > 0.0) com.cubeguide.app.model.AdjacentFaceDirection.RIGHT else com.cubeguide.app.model.AdjacentFaceDirection.LEFT
+            } else {
+                if (dy < 0.0) com.cubeguide.app.model.AdjacentFaceDirection.UP else com.cubeguide.app.model.AdjacentFaceDirection.DOWN
+            }
+            if (dir !in usedDirs) {
+                usedDirs.add(dir)
+                usedCenters.add(cand.colors[4])
+                secondary.add(com.cubeguide.app.model.ObservedFaceReading(cand.colors, dir))
+            }
         }
+        return Triple(TrackingStatus.LOCKED_6DOF, best.colors, secondary)
     }
 }
 

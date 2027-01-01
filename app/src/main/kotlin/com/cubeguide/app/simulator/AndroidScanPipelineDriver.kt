@@ -116,27 +116,49 @@ class AndroidArMoveFrameObserver(
         expectedState: CubeState,
         profile: CalibratedColorProfile
     ): Pair<TrackingStatus, List<CubeColor>?> {
+        val pose = observeTrackedPose(packet, expectedState, profile, targetMove = null)
+        return if (pose.status == TrackingStatus.LOCKED_6DOF && pose.observedFrontColors != null) {
+            pose.status to pose.observedFrontColors
+        } else {
+            TrackingStatus.LOST_FALLBACK to null
+        }
+    }
+
+    fun observeTrackedPose(
+        packet: RgbFramePacket,
+        expectedState: CubeState,
+        profile: CalibratedColorProfile,
+        targetMove: com.cubeguide.app.model.CubeMove? = null,
+        stepGeneration: Long = -1L
+    ): com.cubeguide.app.vision.tracking.TrackedCubePose {
         val patch = packet.patch
         if (!OpenCvInitializer.ensureInitialized()) {
-            return TrackingStatus.LOST_FALLBACK to null
+            return com.cubeguide.app.vision.tracking.TrackedCubePose(
+                status = TrackingStatus.LOST_FALLBACK,
+                glModelViewMatrix = FloatArray(16),
+                glProjectionMatrix = FloatArray(16),
+                orientation24 = com.cubeguide.app.model.CubeOrientation.IDENTITY,
+                observedFrontColors = null,
+                reprojectionErrorPx = Double.POSITIVE_INFINITY,
+                confidence = 0f,
+                timestampMs = packet.timestampMs,
+                stepGeneration = stepGeneration
+            )
         }
         val mat = Mat(patch.height, patch.width, CvType.CV_8UC3)
         return try {
             mat.put(0, 0, patch.rgb)
             val intrinsics = CameraIntrinsics.defaultFor(patch.width, patch.height)
-            val pose = tracker.processRgbMat(
+            tracker.processRgbMat(
                 rgb = mat,
                 rawIntrinsics = intrinsics,
                 expectedState = expectedState,
                 colorProfile = profile,
+                targetMove = targetMove,
                 nowMs = packet.timestampMs,
-                runtimeProfile = runtimeProfile
+                runtimeProfile = runtimeProfile,
+                stepGeneration = stepGeneration
             )
-            if (pose.status == TrackingStatus.LOCKED_6DOF && pose.observedFrontColors != null) {
-                pose.status to pose.observedFrontColors
-            } else {
-                TrackingStatus.LOST_FALLBACK to null
-            }
         } finally {
             mat.release()
         }

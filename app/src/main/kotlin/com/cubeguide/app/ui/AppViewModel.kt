@@ -41,10 +41,13 @@ import com.cubeguide.app.vision.color.GlobalColorResolver
 import com.cubeguide.app.vision.tracking.CubeStateReconstructor
 import com.cubeguide.app.vision.tracking.MoveVerificationMachine
 import com.cubeguide.app.vision.tracking.ObservedFaceAdjacency
+import com.cubeguide.app.vision.tracking.ProgressionDirective
 import com.cubeguide.app.vision.tracking.RegisteredFaceRecord
 import com.cubeguide.app.vision.tracking.ScanFrameFeedback
+import com.cubeguide.app.vision.tracking.SolveProgressionController
 import com.cubeguide.app.vision.tracking.TrackedCubePose
 import com.cubeguide.app.vision.tracking.TrackingStatus
+import com.cubeguide.app.vision.tracking.VerificationPhase
 import com.cubeguide.app.vision.tracking.VerificationSnapshot
 import com.cubeguide.app.vision.tracking.VerificationState
 import kotlinx.coroutines.Dispatchers
@@ -117,6 +120,8 @@ data class ArSolvingUiState(
     val moves: List<CubeMove> = emptyList(),
     val stepStates: List<CubeState> = listOf(CubeState.SOLVED),
     val currentStepIndex: Int = 0,
+    val stepGeneration: Long = 0L,
+    val isAdvancingStep: Boolean = false,
     val isPaused: Boolean = false,
     val isReplanning: Boolean = false,
     val trackingStatus: TrackingStatus = TrackingStatus.ACQUIRING,
@@ -244,15 +249,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var simulatorSeedCounter: Long = 202601L
     private var simulatorJob: Job? = null
 
-    // Keep Front/Top reference grip stable during solving instead of flipping mid-rotation;
-    // verification still matches S_t / S_{t+1} across all 24 orientations.
-    private val moveVerifier = MoveVerificationMachine(autoRemapOrientation = false)
+    // Hysteresis-protected 24-orientation reacquisition + expected-state move verification.
+    // orientationSettleWindowMs prevents mid-rotation flicker while restoring AR guidance
+    // cleanly when the user turns the cube around to expose the back face.
+    private val moveVerifier = MoveVerificationMachine(
+        settleWindowMs = 300L,
+        orientationSettleWindowMs = 220L,
+        autoRemapOrientation = true
+    )
+    private val progressionController = SolveProgressionController()
     private val orientationMachine = OrientationGuidanceMachine(settleWindowMs = 260L)
     private var solveJob: Job? = null
     private var arTimerJob: Job? = null
     private var verifiedAdvanceJob: Job? = null
+    private var manualVerifiedNotifiedGen: Long = -1L
     private var focusNonce = 0
     private var didCheckDirectCamera = false
+
+    private fun cancelPendingAdvance() {
+        verifiedAdvanceJob?.cancel()
+        verifiedAdvanceJob = null
+    }
 
     init {
         // Periodic thermal & memory pressure polling (strictly >= 11s interval inside ThermalGovernor)
@@ -289,6 +306,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigateTo(target: AppScreen) {
         if (_screen.value == AppScreen.AR_SOLVING && target != AppScreen.AR_SOLVING) {
+            cancelPendingAdvance()
             stopArTimer()
             feedback.stopSpeaking()
         }
@@ -879,6 +897,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        cancelPendingAdvance()
+        manualVerifiedNotifiedGen = -1L
+        val progState = progressionController.startSolve(result.moves.size)
         moveVerifier.resetForStep(CubeOrientation.IDENTITY)
         val initialSnap = moveVerifier.currentSnapshot(states[0], result.moves.firstOrNull())
         val initialOri = orientationMachine.start(states[0], CubeOrientation.IDENTITY, CubeOrientation.IDENTITY)
@@ -889,6 +910,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             moves = result.moves,
             stepStates = states,
             currentStepIndex = 0,
+            stepGeneration = progState.stepGeneration,
+            isAdvancingStep = false,
             isPaused = false,
             isReplanning = false,
             trackingStatus = TrackingStatus.ACQUIRING,
@@ -929,7 +952,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun onArTrackedPose(pose: TrackedCubePose) {
         val cur = _arSolving.value
         if ((cur.isPaused && !cur.showOrientationAssistant) || cur.isReplanning || _screen.value != AppScreen.AR_SOLVING) return
-        if (!cur.showOrientationAssistant && verifiedAdvanceJob?.isActive == true) return
+        if (!cur.showOrientationAssistant && (cur.isAdvancingStep || verifiedAdvanceJob?.isActive == true)) return
+        if (!progressionController.isObservationCurrent(pose.stepGeneration)) return
 
         val lockedQuad = if (pose.status == TrackingStatus.LOCKED_6DOF) pose.trackedQuadPreviewNorm else null
         val confidentObservedOri = when {
@@ -946,18 +970,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 canonicalState = cur.currentCanonicalState,
                 observedFront9 = pose.observedFrontColors,
                 trackingStatus = pose.status,
-                nowMs = pose.timestampMs
+                nowMs = pose.timestampMs,
+                secondaryObservedFaces = pose.secondaryObservedFaces
             )
 
             if (oriSnap.state == OrientationGuidanceState.TARGET_ORIENTATION_REACHED) {
                 feedback.successHaptic(preferences.value.hapticsEnabled)
+                cancelPendingAdvance()
+                val bumped = progressionController.bumpGeneration()
                 moveVerifier.resetForStep(oriSnap.targetOrientation)
                 val syncedVer = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
                 _arSolving.update {
                     it.copy(
+                        stepGeneration = bumped.stepGeneration,
+                        isAdvancingStep = false,
                         trackingStatus = pose.status,
                         trackedQuadPreviewNorm = lockedQuad,
                         lastOrientationMatchScore = pose.orientationMatchScore,
+                        lastObservedOrientation = oriSnap.targetOrientation,
                         verification = syncedVer,
                         orientationGuidance = oriSnap,
                         showOrientationAssistant = false,
@@ -1003,36 +1033,77 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val autoAdvanceEnabled = preferences.value.autoAdvanceVerification
+        val prevOrientationId = cur.verification.activeOrientation.id
         val snap = moveVerifier.onObservation(
             canonicalCurrentState = cur.currentCanonicalState,
             canonicalTargetMove = cur.currentCanonicalMove,
             observedFront9 = pose.observedFrontColors,
             trackingStatus = pose.status,
-            autoAdvanceEnabled = preferences.value.autoAdvanceVerification,
-            nowMs = pose.timestampMs
+            autoAdvanceEnabled = autoAdvanceEnabled,
+            nowMs = pose.timestampMs,
+            secondaryObservedFaces = pose.secondaryObservedFaces
         )
+
+        val orientationReacquired = snap.activeOrientation.id != prevOrientationId
+        val syncedObservedOri = when {
+            pose.status == TrackingStatus.LOST_FALLBACK -> null
+            orientationReacquired -> snap.activeOrientation
+            snap.phase == VerificationPhase.REACQUIRING_ORIENTATION -> confidentObservedOri
+            else -> confidentObservedOri
+        }
 
         val prevState = cur.verification.state
         val shouldExpandMini = pose.status != TrackingStatus.LOCKED_6DOF || snap.isHiddenBackFace
+        val (directive, progState) = progressionController.onVerificationResult(
+            verification = snap,
+            observedGeneration = pose.stepGeneration,
+            autoAdvanceEnabled = autoAdvanceEnabled
+        )
 
-        if (snap.state == VerificationState.CONFIRMED && prevState != VerificationState.CONFIRMED) {
+        if (directive == ProgressionDirective.SCHEDULE_AUTO_ADVANCE) {
             feedback.successHaptic(preferences.value.hapticsEnabled)
+            val expectedGen = progState.stepGeneration
             _arSolving.update {
                 it.copy(
                     trackingStatus = pose.status,
                     verification = snap,
+                    isAdvancingStep = true,
                     trackedQuadPreviewNorm = lockedQuad,
                     lastOrientationMatchScore = pose.orientationMatchScore,
+                    lastObservedOrientation = snap.activeOrientation,
                     showWrongMoveCorrectionArrow = false,
                     showObservedWrongCube = false,
                     miniCubeExpanded = shouldExpandMini,
-                    lastVerifiedNotice = "Move verified!"
+                    lastVerifiedNotice = "Move verified"
                 )
             }
-            verifiedAdvanceJob?.cancel()
+            cancelPendingAdvance()
             verifiedAdvanceJob = viewModelScope.launch {
                 delay(420L)
-                nextStep(fromAutoVerify = true)
+                nextStep(fromAutoVerify = true, expectedGeneration = expectedGen)
+            }
+            return
+        }
+
+        if (directive == ProgressionDirective.WAIT_FOR_MANUAL_NEXT) {
+            if (manualVerifiedNotifiedGen != cur.stepGeneration) {
+                manualVerifiedNotifiedGen = cur.stepGeneration
+                feedback.successHaptic(preferences.value.hapticsEnabled)
+            }
+            _arSolving.update {
+                it.copy(
+                    trackingStatus = pose.status,
+                    verification = snap,
+                    isAdvancingStep = false,
+                    trackedQuadPreviewNorm = lockedQuad,
+                    lastOrientationMatchScore = pose.orientationMatchScore,
+                    lastObservedOrientation = snap.activeOrientation,
+                    showWrongMoveCorrectionArrow = false,
+                    showObservedWrongCube = false,
+                    miniCubeExpanded = shouldExpandMini,
+                    lastVerifiedNotice = null
+                )
             }
             return
         }
@@ -1043,8 +1114,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     trackingStatus = pose.status,
                     verification = snap,
+                    isAdvancingStep = false,
                     trackedQuadPreviewNorm = lockedQuad,
                     lastOrientationMatchScore = pose.orientationMatchScore,
+                    lastObservedOrientation = syncedObservedOri,
                     isPaused = true,
                     showObservedWrongCube = true,
                     miniCubeExpanded = true
@@ -1060,9 +1133,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 trackingStatus = pose.status,
                 verification = snap,
+                isAdvancingStep = false,
                 trackedQuadPreviewNorm = lockedQuad,
                 lastOrientationMatchScore = pose.orientationMatchScore,
-                lastObservedOrientation = confidentObservedOri,
+                lastObservedOrientation = syncedObservedOri,
                 miniCubeExpanded = shouldExpandMini
             )
         }
@@ -1075,19 +1149,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun nextStep(fromAutoVerify: Boolean = false) {
+    fun nextStep(fromAutoVerify: Boolean = false, expectedGeneration: Long? = null) {
         if (fromAutoVerify) {
             verifiedAdvanceJob = null
         } else {
-            verifiedAdvanceJob?.cancel()
-            verifiedAdvanceJob = null
+            cancelPendingAdvance()
         }
         val cur = _arSolving.value
-        val nextIdx = cur.currentStepIndex + 1
+        if (cur.moves.isEmpty() || cur.currentStepIndex >= cur.moves.size) return
+
+        // Keep progressionController synchronized if tests populated _arSolving directly
+        if (progressionController.snapshot().totalSteps != cur.moves.size) {
+            progressionController.startSolve(cur.moves.size)
+        }
+        val (directive, progState) = progressionController.commitStepAdvance(
+            fromAutoVerify = fromAutoVerify,
+            expectedGeneration = expectedGeneration
+        )
+        if (directive == ProgressionDirective.NO_OP) return
+
         feedback.tickHaptic(preferences.value.hapticsEnabled)
 
-        if (nextIdx >= cur.moves.size) {
-            // Solved!
+        if (directive == ProgressionDirective.SOLVE_COMPLETED) {
+            // Solved — strictly once!
+            cancelPendingAdvance()
             stopArTimer()
             feedback.successHaptic(preferences.value.hapticsEnabled)
             _solvedSummary.value = SolvedSummaryUiState(
@@ -1110,11 +1195,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val nextIdx = progState.currentStepIndex
         moveVerifier.resetForStep(cur.verification.activeOrientation)
         val nextSnap = moveVerifier.currentSnapshot(cur.stepStates[nextIdx], cur.moves[nextIdx])
         _arSolving.update {
             it.copy(
                 currentStepIndex = nextIdx,
+                stepGeneration = progState.stepGeneration,
+                isAdvancingStep = false,
                 isPaused = false,
                 verification = nextSnap,
                 lastObservedOrientation = null,
@@ -1123,7 +1211,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 showOrientationAssistant = false,
                 orientationAssistantDismissedManually = false,
                 demoPaused = false,
-                lastVerifiedNotice = if (fromAutoVerify) "Move verified!" else null
+                lastVerifiedNotice = if (fromAutoVerify) "Move verified" else null
             )
         }
         if (fromAutoVerify) {
@@ -1135,19 +1223,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun previousStep() {
+        cancelPendingAdvance()
         val cur = _arSolving.value
+        val progState = progressionController.stepBack()
         val prevIdx = (cur.currentStepIndex - 1).coerceAtLeast(0)
         moveVerifier.resetForStep(cur.verification.activeOrientation)
         val prevSnap = moveVerifier.currentSnapshot(cur.stepStates[prevIdx], cur.moves.getOrNull(prevIdx))
         _arSolving.update {
             it.copy(
                 currentStepIndex = prevIdx,
+                stepGeneration = progState.stepGeneration,
+                isAdvancingStep = false,
                 isPaused = false,
                 verification = prevSnap,
                 lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
                 showObservedWrongCube = false,
-                showOrientationAssistant = false
+                showOrientationAssistant = false,
+                lastVerifiedNotice = null
             )
         }
         feedback.tickHaptic(preferences.value.hapticsEnabled)
@@ -1159,8 +1252,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveAndExitArSolve() {
+        cancelPendingAdvance()
         stopArTimer()
-        _arSolving.update { it.copy(isPaused = true) }
+        _arSolving.update { it.copy(isPaused = true, isAdvancingStep = false) }
         _screen.value = AppScreen.HOME
     }
 
@@ -1173,18 +1267,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun discardActiveSolve() {
+        cancelPendingAdvance()
+        progressionController.clear()
         stopArTimer()
         _arSolving.value = ArSolvingUiState()
         _screen.value = AppScreen.HOME
     }
 
     fun restartArSolve() {
+        cancelPendingAdvance()
+        manualVerifiedNotifiedGen = -1L
         val cur = _arSolving.value
+        val progState = progressionController.restartSolve()
         moveVerifier.resetForStep(CubeOrientation.IDENTITY)
         val snap = moveVerifier.currentSnapshot(cur.stepStates[0], cur.moves.firstOrNull())
         _arSolving.update {
             it.copy(
                 currentStepIndex = 0,
+                stepGeneration = progState.stepGeneration,
+                isAdvancingStep = false,
                 isPaused = false,
                 verification = snap,
                 lastObservedOrientation = null,
@@ -1193,6 +1294,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 showOrientationAssistant = false,
                 orientationAssistantDismissedManually = false,
                 trackedQuadPreviewNorm = null,
+                lastVerifiedNotice = null,
                 elapsedMs = 0L
             )
         }
@@ -1263,12 +1365,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         feedback.tickHaptic(preferences.value.hapticsEnabled)
 
         if (afterStep.state == OrientationGuidanceState.TARGET_ORIENTATION_REACHED) {
+            cancelPendingAdvance()
+            val bumped = progressionController.bumpGeneration()
             moveVerifier.resetForStep(afterStep.targetOrientation)
             val snap = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
             _arSolving.update {
                 it.copy(
+                    stepGeneration = bumped.stepGeneration,
+                    isAdvancingStep = false,
                     verification = snap,
                     orientationGuidance = afterStep,
+                    lastObservedOrientation = afterStep.targetOrientation,
                     showOrientationAssistant = false,
                     orientationAssistantDismissedManually = true,
                     isPaused = false,
@@ -1301,11 +1408,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun recalibrateTracking() {
+        cancelPendingAdvance()
         val cur = _arSolving.value
+        val bumped = progressionController.bumpGeneration()
         moveVerifier.resetForStep(CubeOrientation.IDENTITY)
         val snap = moveVerifier.currentSnapshot(cur.currentCanonicalState, cur.currentCanonicalMove)
         _arSolving.update {
             it.copy(
+                stepGeneration = bumped.stepGeneration,
+                isAdvancingStep = false,
                 verification = snap,
                 lastObservedOrientation = null,
                 showWrongMoveCorrectionArrow = false,
@@ -1326,7 +1437,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val wrongState = cur.verification.observedWrongCubeState ?: return
         if (cur.isReplanning) return
 
-        _arSolving.update { it.copy(isReplanning = true) }
+        cancelPendingAdvance()
+        _arSolving.update { it.copy(isReplanning = true, isAdvancingStep = false) }
         viewModelScope.launch {
             val outcome = solver.replanFast(wrongState)
             if (outcome is SolveOutcome.Success) {
@@ -1337,6 +1449,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     s = s.applyMove(m)
                     newStates.add(s)
                 }
+                val progState = progressionController.replan(outcome.moves.size)
                 moveVerifier.resetForStep(cur.verification.activeOrientation)
                 val snap = moveVerifier.currentSnapshot(newStates[0], outcome.moves.firstOrNull())
                 _arSolving.update {
@@ -1346,6 +1459,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         moves = outcome.moves,
                         stepStates = newStates,
                         currentStepIndex = 0,
+                        stepGeneration = progState.stepGeneration,
+                        isAdvancingStep = false,
                         isPaused = false,
                         isReplanning = false,
                         showWrongMoveCorrectionArrow = false,
