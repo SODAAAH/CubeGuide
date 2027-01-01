@@ -1698,7 +1698,9 @@ class CubeScanPipeline(
         val sample = extractCellsAndGrid(warpedPatch)
         val grid = sample.gridMetrics
         val labTiles = sample.labTiles
-        val glareRatios = sample.glareRatios
+        val rawGlareRatios = sample.glareRatios
+        val tileCoreStds = sample.tileCoreStds
+        val tileRingMaxChroma = sample.tileRingMaxChroma
 
         val classifications = GlobalColorResolver.classifyFaceWithConfidence(labTiles, colorProfile, colorConfig)
         val provisionalColors = classifications.map { it.color }
@@ -1713,11 +1715,37 @@ class CubeScanPipeline(
         val scaleFactor = (avgSidePx / PATCH_SIZE.toDouble()).coerceIn(0.35, 1.0)
         val effectiveMinSharpness = (MIN_LAPLACIAN_SHARPNESS * scaleFactor * scaleFactor).coerceIn(7.5, MIN_LAPLACIAN_SHARPNESS)
 
-        val maxGlare = glareRatios.maxOrNull() ?: 0f
-        val meanL = labTiles.map { it.l }.average()
+        val sortedRawL = labTiles.map { it.l }.sorted()
+        val meanL = sortedRawL.average()
+        val rawP90L = sortedRawL[7]
         val maxChroma = labTiles.maxOfOrNull { it.chroma } ?: 0.0
-        // Reject truly dark/black achromatic tiles while allowing rich saturated Blue/Red tiles under locked AE
+        // Reject truly dark/pitch-black adverse scenes and black monitors/desks BEFORE compensation!
         val hasDarkAchromaticTile = labTiles.any { it.l < MIN_TILE_L && it.chroma < 18.0 }
+        val tooDarkAdverse = meanL < 20.0 || rawP90L < 28.0 || (meanL < 26.0 && maxChroma < 24.0)
+        // Reject near-black/monochrome non-cube grids (laptop keyboards / dark tiled backgrounds)
+        val chromaticCount = labTiles.count { it.chroma >= 20.0 }
+        val brightWhiteCount = labTiles.count { it.l >= 68.0 && it.chroma <= 22.0 }
+        val neutralMonochromeNonCube = chromaticCount <= 1 && brightWhiteCount < 7 && meanL < 62.0
+
+        // Clean uniform White stickers in bright daylight often clip to RGB 254..255 with tiny coreStd (< 4.5).
+        // Distinguish real specular glare (hotspot on a chromatic sticker, high coreStd, or global washout)
+        // from clean uniform White stickers so daylight White-bearing faces are not falsely rejected.
+        val rawBlownCount = rawGlareRatios.count { it > MAX_TILE_GLARE_RATIO }
+        val isGlobalWashout = (meanL > MAX_EXPOSURE_L && chromaticCount <= 2) ||
+            (rawBlownCount >= 5 && chromaticCount <= 3 && meanL > 86.0)
+        val glareRatios = FloatArray(9) { i ->
+            // Verify BOTH inner core uniformity AND outer sticker ring achromaticity (< 20):
+            // a specular lamp highlight on a colored sticker leaves its outer sticker rim chromatic (>= 22),
+            // whereas a genuinely white sticker in bright daylight is achromatic all the way to its rim.
+            val isCleanUniformWhite = !isGlobalWashout &&
+                classifications[i].color == CubeColor.WHITE &&
+                tileCoreStds[i] <= 4.5 &&
+                tileRingMaxChroma[i] <= 20.0 &&
+                (chromaticCount >= 2 || (meanL <= 95.5 && grid.validBoundaries >= 8 && tileCoreStds[i] <= 3.5))
+            if (isCleanUniformWhite) 0f else rawGlareRatios[i]
+        }
+        val maxGlare = glareRatios.maxOrNull() ?: 0f
+
         val lightingSpreadBad = hasSevereSameColorLightingMismatch(
             IlluminationCompensator.compensateFaceTiles(labTiles),
             provisionalColors
@@ -1726,7 +1754,8 @@ class CubeScanPipeline(
         val qualityFailureReason = when {
             maxGlare > MAX_TILE_GLARE_RATIO -> "Glare on stickers — adjust the lighting or angle."
             sharpness < effectiveMinSharpness -> "Hold steady — image is blurry."
-            meanL < MIN_EXPOSURE_L || hasDarkAchromaticTile -> "Too dark — move to brighter lighting."
+            tooDarkAdverse || hasDarkAchromaticTile -> "Too dark — turn on flash or move to brighter lighting."
+            neutralMonochromeNonCube -> "No Rubik's Cube sticker colors detected."
             meanL > MAX_EXPOSURE_L && maxChroma < 12.0 -> "Overexposed — reduce direct light."
             lightingSpreadBad -> "Uneven shadow across cube — adjust the angle."
             else -> ""
@@ -1767,17 +1796,17 @@ class CubeScanPipeline(
         const val MSG_LOW_CONFIDENCE = "Some stickers are difficult to recognize. Adjust the lighting or angle."
 
         private const val MIN_CORNER_MARGIN_PX = 4.0
-        private const val MIN_EDGE_PX = 42.0
-        private const val MIN_FRAME_AREA_FRAC = 0.014
+        private const val MIN_EDGE_PX = 40.0
+        private const val MIN_FRAME_AREA_FRAC = 0.010
         private const val MAX_FRAME_AREA_FRAC = 0.86
 
-        // Perspective-tolerant trapezoid bounds (supports up to ~48° 3D tilt AND arbitrary 0-360° rotation!)
-        private const val MIN_INTERIOR_ANGLE_DEG = 48.0
-        private const val MAX_INTERIOR_ANGLE_DEG = 132.0
-        private const val MIN_PERSPECTIVE_ASPECT = 0.50
-        private const val MAX_PERSPECTIVE_ASPECT = 2.00
-        private const val MIN_EDGE_SYMMETRY = 0.52
-        private const val MIN_DIAGONAL_RATIO = 0.50
+        // Perspective-tolerant trapezoid bounds (supports 3-face oblique tilt up to ~48° AND arbitrary 0-360° rotation!)
+        private const val MIN_INTERIOR_ANGLE_DEG = 43.0
+        private const val MAX_INTERIOR_ANGLE_DEG = 137.0
+        private const val MIN_PERSPECTIVE_ASPECT = 0.44
+        private const val MAX_PERSPECTIVE_ASPECT = 2.27
+        private const val MIN_EDGE_SYMMETRY = 0.46
+        private const val MIN_DIAGONAL_RATIO = 0.45
 
         private const val MAX_CELL_CORE_STD = 11.2
         private const val MAX_MEAN_CORE_STD = 8.8
@@ -1890,6 +1919,8 @@ class CubeScanPipeline(
         private data class CellAndGridExtraction(
             val labTiles: List<CieLab>,
             val glareRatios: FloatArray,
+            val tileCoreStds: DoubleArray,
+            val tileRingMaxChroma: DoubleArray,
             val gridMetrics: GridStructureMetrics
         )
 
@@ -1902,6 +1933,7 @@ class CubeScanPipeline(
             val labTiles = ArrayList<CieLab>(9)
             val glareRatios = FloatArray(9)
             val coreStds = DoubleArray(9)
+            val ringMaxChroma = DoubleArray(9)
 
             val lVals = DoubleArray(400)
             val aVals = DoubleArray(400)
@@ -1978,6 +2010,28 @@ class CubeScanPipeline(
                         sumSq += (dl * dl + da * da + db * db)
                     }
                     coreStds[idx] = sqrt(sumSq / pool.size.coerceAtLeast(1))
+
+                    // Sample 8 outer-ring points strictly inside the sticker (15%..85%, outside the 22..78% glare core)
+                    // to detect chromatic rims around specular highlights on colored stickers.
+                    val cOriginX = col * cellSize
+                    val cOriginY = row * cellSize
+                    val r15 = (cellSize * 0.15).toInt()
+                    val r50 = (cellSize * 0.50).toInt()
+                    val r85 = (cellSize * 0.85).toInt()
+                    val r17 = (cellSize * 0.17).toInt()
+                    val r83 = (cellSize * 0.83).toInt()
+                    val ringOffsets = arrayOf(
+                        r15 to r50, r85 to r50, r50 to r15, r50 to r85,
+                        r17 to r17, r83 to r17, r17 to r83, r83 to r83
+                    )
+                    var maxRingC = 0.0
+                    for ((dx, dy) in ringOffsets) {
+                        val rx = (cOriginX + dx).coerceIn(0, patch.width - 1)
+                        val ry = (cOriginY + dy).coerceIn(0, patch.height - 1)
+                        val c = CieLab.fromRgb(patch.r(rx, ry), patch.g(rx, ry), patch.b(rx, ry)).chroma
+                        if (c > maxRingC) maxRingC = c
+                    }
+                    ringMaxChroma[idx] = maxRingC
                 }
             }
 
@@ -2027,6 +2081,8 @@ class CubeScanPipeline(
             return CellAndGridExtraction(
                 labTiles = labTiles,
                 glareRatios = glareRatios,
+                tileCoreStds = coreStds,
+                tileRingMaxChroma = ringMaxChroma,
                 gridMetrics = GridStructureMetrics(
                     validBoundaries = validBoundaries,
                     totalBoundaries = 12,

@@ -28,6 +28,10 @@ import com.cubeguide.app.simulator.AndroidArMoveFrameObserver
 import com.cubeguide.app.simulator.AndroidScanPipelineDriver
 import com.cubeguide.app.simulator.CubeSimulatorEngine
 import com.cubeguide.app.simulator.SimulatorApplicationQaHarness
+import com.cubeguide.app.simulator.VirtualCameraPose
+import com.cubeguide.app.simulator.VirtualCubeCameraFrameSource
+import com.cubeguide.app.simulator.VirtualCubeCameraRenderer
+import com.cubeguide.app.simulator.VirtualSceneConfig
 import com.cubeguide.app.ui.screens.SimulatorUiState
 import com.cubeguide.app.vision.camera.CameraHardwareProfile
 import com.cubeguide.app.vision.camera.NormPoint
@@ -71,7 +75,7 @@ enum class AppScreen {
 
 data class ScannerUiState(
     val registeredFaces: Map<Int, RegisteredFaceRecord> = emptyMap(),
-    val observedAdjacencies: List<ObservedFaceAdjacency> = emptyList(),
+    val observedAdjacencies: List<ObservedFaceAdjacency> = emptyMap<Face, Int>().let { emptyList() },
     val rescanningSlotId: Int? = null,
     val lastReconstructionSlotMap: Map<Face, Int> = emptyMap(),
     val isReconstructing: Boolean = false,
@@ -79,7 +83,8 @@ data class ScannerUiState(
     val manualCaptureError: String? = null,
     val torchEnabled: Boolean = false,
     val aeAwbLocked: Boolean = false,
-    val cameraHardwareLevel: String = "CHECKING"
+    val cameraHardwareLevel: String = "CHECKING",
+    val isVirtualCameraMode: Boolean = false
 ) {
     val capturedCount: Int get() = registeredFaces.size
 }
@@ -184,6 +189,7 @@ data class ArSolvingUiState(
     val totalSteps: Int get() = moves.size
     val completedSteps: Int get() = currentStepIndex.coerceIn(0, moves.size)
     val remainingSteps: Int get() = (moves.size - currentStepIndex).coerceAtLeast(0)
+    val hasUnfinishedSolve: Boolean get() = moves.isNotEmpty() && currentStepIndex < moves.size
 }
 
 data class SolvedSummaryUiState(
@@ -273,6 +279,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Navigation ----
 
+    private val _virtualCameraSource = MutableStateFlow<VirtualCubeCameraFrameSource?>(null)
+    val virtualCameraSource: StateFlow<VirtualCubeCameraFrameSource?> = _virtualCameraSource.asStateFlow()
+
+    @Volatile
+    private var virtualTargetPose: VirtualCameraPose = VirtualCubeCameraRenderer.poseFacingFace(Face.F)
+    @Volatile
+    private var virtualSceneSeed: Long = 9100L
+
     fun navigateTo(target: AppScreen) {
         if (_screen.value == AppScreen.AR_SOLVING && target != AppScreen.AR_SOLVING) {
             stopArTimer()
@@ -281,12 +295,55 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (_screen.value == AppScreen.SOLVE_CONFIG && target != AppScreen.SOLVE_CONFIG) {
             cancelSolve()
         }
+        // Always isolate virtual-camera sessions from physical scanning when leaving scan/verify flow
+        if (target == AppScreen.HOME || target == AppScreen.SIMULATOR) {
+            _virtualCameraSource.value = null
+            _scanner.update { if (it.isVirtualCameraMode) it.copy(isVirtualCameraMode = false) else it }
+        }
         _screen.value = target
     }
 
     fun startNewScan() {
-        _scanner.value = ScannerUiState()
+        // Strictly force physical camera mode — zero virtual-camera contamination
+        _virtualCameraSource.value = null
+        _scanner.value = ScannerUiState(isVirtualCameraMode = false)
         _screen.value = AppScreen.SCANNER
+    }
+
+    /**
+     * Opens the real [ScannerScreen] backed ONLY by raw rendered RGB frames from the
+     * simulator's current cube snapshot (hidden ground truth is NEVER injected into recognition,
+     * reconstruction, validation, or solving).
+     */
+    fun openVirtualCameraScannerFromSimulator() {
+        val snap = simulatorEngine.snapshot
+        if (!snap.isValid) {
+            _simulator.update {
+                it.copy(engineSnapshot = snap.copy(lastError = "Cannot scan an invalid cube state in virtual camera mode."))
+            }
+            return
+        }
+        val isolatedCubeCopy = CubeState(snap.currentState.stickers.toList())
+        virtualTargetPose = VirtualCubeCameraRenderer.poseFacingFace(Face.F)
+        virtualSceneSeed = snap.scrambleSeed
+        _virtualCameraSource.value = VirtualCubeCameraFrameSource(
+            cubeStateProvider = { isolatedCubeCopy },
+            poseProvider = { virtualTargetPose },
+            sceneConfigProvider = { VirtualSceneConfig(seed = virtualSceneSeed) }
+        )
+        _scanner.value = ScannerUiState(
+            isVirtualCameraMode = true,
+            cameraHardwareLevel = "VIRTUAL_CAM"
+        )
+        _screen.value = AppScreen.SCANNER
+    }
+
+    fun setVirtualCameraPose(face: Face, tiltOblique: Boolean) {
+        virtualTargetPose = if (tiltOblique) {
+            VirtualCubeCameraRenderer.poseFacingFace(face, extraYawDeg = 20.0, extraPitchDeg = 14.0)
+        } else {
+            VirtualCubeCameraRenderer.poseFacingFace(face, rollDeg = 0.0)
+        }
     }
 
     fun openManualCubeSetup(scrambled: Boolean = false) {
@@ -1048,6 +1105,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 mode = cur.solveMode,
                 optimality = cur.optimality
             )
+            _arSolving.value = ArSolvingUiState()
             _screen.value = AppScreen.SOLVED
             return
         }
@@ -1098,6 +1156,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleArPause() {
         _arSolving.update { it.copy(isPaused = !it.isPaused) }
+    }
+
+    fun saveAndExitArSolve() {
+        stopArTimer()
+        _arSolving.update { it.copy(isPaused = true) }
+        _screen.value = AppScreen.HOME
+    }
+
+    fun resumeActiveSolve() {
+        if (!_arSolving.value.hasUnfinishedSolve) return
+        _arSolving.update { it.copy(isPaused = false) }
+        _screen.value = AppScreen.AR_SOLVING
+        startArTimer()
+        announceCurrentStep()
+    }
+
+    fun discardActiveSolve() {
+        stopArTimer()
+        _arSolving.value = ArSolvingUiState()
+        _screen.value = AppScreen.HOME
     }
 
     fun restartArSolve() {

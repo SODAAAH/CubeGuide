@@ -355,12 +355,19 @@ object GlobalColorResolver {
         config: ColorCalibrationConfig = ColorCalibrationConfig()
     ): List<StickerColorClassification> {
         val compensated = com.cubeguide.app.vision.tracking.IlluminationCompensator.compensateFaceTiles(labTiles)
-        // Gentle per-face illuminant adaptation only when a genuine bright neutral (white) tile exists
+        val chromaticCount = compensated.count { it.chroma >= 24.0 }
+        val maxCompL = compensated.maxOfOrNull { it.l } ?: 0.0
+        // Adaptive illuminant white-balance shift strictly anchored on low-chroma white tiles
+        // (chroma <= 18.0 prevents tan skin tone / wood from acting as a white anchor!).
+        val whiteAnchorFloor = if (chromaticCount >= 3) maxOf(55.0, maxCompL - 12.0) else config.minWhiteLightness
         val whiteCandidate = compensated
-            .filter { it.l >= config.minWhiteLightness && it.chroma <= config.maxWhiteChroma + 6.0 }
+            .filter { it.l >= whiteAnchorFloor && it.chroma <= 18.0 }
             .minByOrNull { (100.0 - it.l) + it.chroma * 1.5 }
-        val shiftA = if (whiteCandidate != null) (whiteCandidate.a * 0.45).coerceIn(-14.0, 14.0) else 0.0
-        val shiftB = if (whiteCandidate != null) (whiteCandidate.b * 0.45).coerceIn(-14.0, 14.0) else 0.0
+        val wbGain = if (chromaticCount >= 2) 0.60 else 0.45
+        val shiftA = if (whiteCandidate != null) (whiteCandidate.a * wbGain).coerceIn(-18.0, 18.0) else 0.0
+        val shiftB = if (whiteCandidate != null) (whiteCandidate.b * wbGain).coerceIn(-18.0, 18.0) else 0.0
+        val rawBrightLowChromaExists = compensated.any { it.l >= 55.0 && it.chroma <= 16.0 }
+        val effectiveWhiteMinL = if (chromaticCount >= 3 && rawBrightLowChromaExists) 55.0 else config.minWhiteLightness
 
         return compensated.map { raw ->
             val lab = CieLab(raw.l, raw.a - shiftA, raw.b - shiftB)
@@ -377,7 +384,7 @@ object GlobalColorResolver {
             }
 
             // 2. Reject mid-tone neutral grays/browns/beiges (walls, wood desks, skin tones)
-            if (lab.l < config.minWhiteLightness && lab.chroma < config.minMidNeutralChromaFloor) {
+            if (lab.l < effectiveWhiteMinL && lab.chroma < config.minMidNeutralChromaFloor) {
                 return@map StickerColorClassification(
                     color = null,
                     deltaE = 99.0,
@@ -393,9 +400,10 @@ object GlobalColorResolver {
             var secondDe = Double.POSITIVE_INFINITY
 
             for ((cubeColor, centroid) in profile.centroids) {
-                // Prevent dark/low-lightness tiles from matching WHITE, and high-chroma tiles from matching WHITE
+                // Prevent dark/low-lightness tiles AND tan skin/wood from matching WHITE
+                val maxChromaForWhite = if (lab.l < config.minWhiteLightness) 16.0 else config.maxWhiteChroma
                 if (cubeColor == CubeColor.WHITE &&
-                    (lab.l < config.minWhiteLightness || lab.chroma > config.maxWhiteChroma)
+                    (lab.l < effectiveWhiteMinL || lab.chroma > maxChromaForWhite)
                 ) {
                     continue
                 }
@@ -410,7 +418,13 @@ object GlobalColorResolver {
             }
 
             val margin = if (secondDe.isFinite()) (secondDe - bestDe) else 0.0
-            if (!bestDe.isFinite() || bestDe > config.maxOutOfDistributionDeltaE) {
+            val isVividSpeedcubeSticker = lab.chroma >= 42.0 && lab.l in 30.0..87.5
+            val effectiveMaxDe = if (isVividSpeedcubeSticker) {
+                config.maxOutOfDistributionDeltaE + 6.0
+            } else {
+                config.maxOutOfDistributionDeltaE
+            }
+            if (!bestDe.isFinite() || bestDe > effectiveMaxDe) {
                 return@map StickerColorClassification(
                     color = null,
                     deltaE = bestDe.coerceAtMost(99.0),
@@ -420,8 +434,12 @@ object GlobalColorResolver {
                 )
             }
 
-            val confident = margin >= config.minConfidenceMargin &&
-                bestDe <= (config.maxOutOfDistributionDeltaE * 0.85)
+            val confident = if (isVividSpeedcubeSticker) {
+                margin >= 2.2 || lab.chroma >= 52.0
+            } else {
+                margin >= config.minConfidenceMargin &&
+                    bestDe <= (config.maxOutOfDistributionDeltaE * 0.85)
+            }
 
             StickerColorClassification(
                 color = bestColor,

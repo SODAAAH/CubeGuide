@@ -58,9 +58,32 @@ Every bug below was reproduced with concrete evidence, covered by automated regr
 
 ---
 
+## Additional Production Bugs Discovered & Fixed in Phase 2 Closure (v1.5)
+
+Tracked in `sim_qa/results/failure_15_categories_before.json` → `sim_qa/results/failure_15_categories_after.json` (all 15 failure categories classified with exact evidence):
+
+### Bug 5 — Multi-Face Coplanar Basis Merging, Vector Sign/Swap Collapse, and Cross-Source Deduplication Erasure (`CoplanarFaceLatticeExtractor.kt`, `CubeFaceAnalyzer.kt`)
+- **Root Causes:** (a) Adjacent faces on 2-face yaw/pitch cubes share axis angles (`0°/90°`) and merged into `> 11` sticker groups; (b) component-wise medians of unaligned `uVec`/`vVec` collapsed `det → 0` near `±45°` and `0°/90°`; (c) raw `convexHull` (`18–45` vertices) bypassed 5–6 vertex hexagon splitting; (d) `deduplicateQuads` let a 2-face-merged `opencv-contour` erase an exact `coplanar-lattice` quad; (e) repeating `tiled_floor` tiles polluted sticker clusters; (f) `isCubeLikeRgb` (`minC >= 180`) dropped dim white stickers (`exp 0.55–0.85`).
+- **Fix:** Added per-axis `(uLen, vLen)` scale separation (`>= 0.74`), basis alignment before median, `approxPolyDP` on convex hulls, monochrome repeating-tile stripping (`>= 10` matching-RGB tiles), source-aware corner deduplication, merged 1×2/1×3 stickerless run splitting, and CLAHE sticker-lattice recovery.
+- **Measured Impact:** Real Android `e2e_500` face capture jumped **`91/180 → 144/180` (`+58.2%`)** (`0/30 → 5/30` all-6 solved); held-out Android acceptance reached **`19/20 (95.0%)` Normal** (`20/20` all-6) and **`15/20 (75.0%)` Challenging** (`19/20` all-6) with **`0/40` hard-neg FPs**.
+
+### Bug 6 — Outer-Ring White-Sticker vs Specular-Glare Separation (`CubeScanPipeline.kt`)
+- **Root Cause:** Evenly lit daylight white stickers hitting `RGB >= 254` triggered `"Glare on stickers"`, while naive inner-core exemption let center-glared colored stickers pass.
+- **Fix:** Added 8-point outer sticker-ring chroma check (`tileRingMaxChroma <= 20.0`) inside `extractCellsAndGrid`: uniform white stickers (achromatic core + rim) pass cleanly, while specular lamp hotspots on colored stickers (chromatic rim `>= 22`) and global washouts (`adv_019_washout`) remain **100% rejected** (`0/20` adverse false accepts; `OrderIndependentScannerTest` & `ScannerFalsePositiveAndGatesTest` passing).
+
+### Bug 7 — Stale Post-Capture Tracker / Optical-Flow / ONNX Cache Carryover (`CubeFaceAnalyzer.kt`)
+- **Root Cause:** After capturing face `k`, `tracker` and `opticalFlowTracker` retained face `k`'s ROI and `prevGray`, skipping Stage-0 ONNX on face `k+1` and drifting LK corners into hold resets.
+- **Fix:** Reset `tracker`, `opticalFlowTracker`, `lastOnnxBox`, and `lastNeuralQuads` immediately when `newlyCapturedFaces.isNotEmpty()`, plus hoisted `usedOnnxRoi` so tight ONNX ROI misses always fall back to `fullVisibleRect`.
+
+### Bug 8 — Virtual Camera Scanner Controls Z-Order & Fluorescent Speedcube Provisional Headroom (`ScannerScreen.kt`, `GlobalColorResolver.kt`)
+- **Root Cause:** Virtual Camera controls sat beneath `DynamicMultiFaceOverlay` / HUD scrims, intercepting taps; fluorescent speedcube stickers (`chroma >= 42, L* 30..87.5`) exceeded static `DEFAULT_PROVISIONAL` ΔE before global 6-face calibration.
+- **Fix:** Lifted virtual-camera controls to top-level overlay (`Alignment.TopCenter`, `top = 86.dp`); added `L* <= 87.5`-capped vivid-speedcube provisional headroom (preserving `0/20` adverse washout rejection).
+
+---
+
 ## Remaining Open Architectural Bottlenecks (Honest Engineering Assessment)
 
-1. **Multi-Face Oblique 4-Corner Extraction (PRIMARY BOTTLENECK):** When 2–3 cube faces are simultaneously visible (tilted 20°–45° or touching a frame border as in `seq_03` and tilted `e2e_6face` views), classical OpenCV outer silhouettes become 6-vertex hexagons and BFS merges stickers across adjacent faces (`> 12` stickers). **Recommendation:** Complete Experiment 2 MobileNetV3-Small 4-corner keypoint training on Google Colab GPU so Stage-1 neural landmarks directly emit per-face 4-corner quads inside the ONNX ROI.
-2. **Distant Small Cubes (`z > 0.58 m`, `< 25 px` in 320×320):** Stage-0 ONNX achieves `50%` recall on `distant_small_cube` because `4×` zoom only runs after a pass-1 detection (`score >= 0.50`). Adding a center-crop fallback probe when idle (`SEARCHING_FOR_CUBE` for `> 1.5 s`) would recover distant cubes without raising normal-distance latency.
-3. **Extreme Low-Light Color Classification (`dark_low_light`: `67.6%` sticker accuracy):** Under `0.46×–0.72×` exposure with strong `2900K/7200K` color temperature cast, single-face provisional classification confuses shadowed Red/Orange/Yellow before 6-face white-balance anchoring. Encouraging camera torch or AE exposure lock in low light (already available via CameraX) is recommended.
-4. **Pure-Kotlin Fallback Hard-Negative Leakage on Laptop Keyboards (`6 / 500` in JVM, `0 / 40` on Android OpenCV+ONNX):** When OpenCV is absent (pure-Kotlin fallback) and `onnx_score = 0.0`, high-contrast tiled keyboard/Mondrian grids occasionally slip past `FullFrameCubeLocator` (`1.2%` FPR). On real Android builds (which always bundle OpenCV + ONNX), hard-negative auto-capture FPR was **`0.0%` (`0 / 40`)**.
+1. **Challenging Color/Orientation Edge Cases (`4 / 20` `INVALID_RECON`, `1 / 20` `RECON_MISMATCH`):** On challenging oblique/3000K/7000K cubes, 4 of 19 complete 6-face scans were safely caught by `CubeValidator` as `INVALID_RECON` (zero illegal states sent to solver) due to single-sticker Orange/Yellow or dim-White shifts across frames; 1 normal symmetric 2-generator scramble (`norm_011`) hit a 180° orientation ambiguity without multi-face adjacency.
+2. **Preserved `e2e_500` Border-Clipped Views (`331 / 500` clipped at `360×640`) & Fast Edge-Pan (`seq_03` `37.5%`):** Cubes physically clipped at image boundaries are intentionally rejected by Gate 1 (`Keep the full cube face visible in view`).
+3. **MobileNetV3 Multi-Face Landmark Generalization (`exp4_headcal` vs `exp5_multiface_refined`):** CPU-bounded 2-epoch fine-tuning did not surpass `exp4_headcal` on held-out PBR/val splits; longer GPU training on diverse multi-face real photography remains future work.
+4. **Physical POCO X6 5G On-Device Camera Validation:** All Phase 2 closure metrics above were collected on Android 16 x86_64 emulator + synthetic/virtual camera feeds; real physical POCO X6 5G camera, autofocus, HDR, and thermal soak testing remain explicitly required before public release.

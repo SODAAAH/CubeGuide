@@ -20,25 +20,26 @@ Inspected directly from the live workspace skill registry:
 
 | Metric | Result | Verification Tier |
 | :--- | :--- | :--- |
-| **Rust Unit Tests (`cargo test --release`)** | **8 / 8 passed** (0 failed, 0 skipped) | Unit-tested (Native Rust) |
+| **Rust Unit Tests (`cargo test --release`)** | **8 / 8 passed** (`0` failed, `0` skipped, `cargo fmt --check` clean) | Unit-tested (Native Rust) |
 | **Rust Solver Stress Suite (`stress_solver`)** | **1,200 / 1,200 valid solved (100.0%)**, **200 / 200 invalid rejected (100.0%)** | Integration-tested (Native Rust) |
-| **Kotlin JVM Test Suite (`:app:testDebugUnitTest`)** | **105 / 105 passed** (0 failed, 0 skipped) | Unit + Integration-tested (JVM) |
-| **Android 16 Emulator Instrumentation Suite (`emulator-5554`)** | **12 / 12 passed** (0 failed, 0 skipped) | Emulator-tested (Android 16 x86_64) |
+| **Kotlin JVM Test Suite (`:app:testDebugUnitTest`)** | **122 / 122 passed** (`0` failed, `0` skipped) | Unit + Integration-tested (JVM) |
+| **Android 16 Emulator Instrumentation Suite (`emulator-5554`)** | **17 / 17 passed** across all 5 classes (`0` failed, `0` skipped) | Emulator-tested (Android 16 x86_64) |
+| **Signed Release APK Cold-Launch (`app-universal-release.apk`)** | **PASSED** (`LaunchState: COLD`, `2,207 ms`, `PID 9099`, `0` crashes) | Emulator-tested (Release APK) |
 | **Physical POCO X6 5G Campaign Installs** | **0** (explicitly gated; prior interactive device validation kept separate) | Not executed in this campaign |
-| **Bundled ONNX Recall@IoU 0.50 — Simulated 3D PBR (`N=1,300`)** | **90.46%** (`1,176 / 1,300`, Mean IoU `0.8775`) | Integration-tested (ORT CPU 2T) |
-| **Bundled ONNX Recall@IoU 0.50 — Held-Out BOP PBR (`N=885`)** | **79.66%** (`705 / 885`, Mean IoU `0.8798`) | Integration-tested (ORT CPU 2T) |
+| **Held-Out Acceptance — Normal Controlled (Android 16, `N=20`)** | **95.0%** exact solved (`19 / 20`), **100.0%** all-6 captured (`20 / 20`, `120 / 120` faces) | Emulator-tested (Android 16) |
+| **Held-Out Acceptance — Challenging Supported (Android 16, `N=20`)** | **75.0%** exact solved (`15 / 20`), **95.0%** all-6 captured (`19 / 20`, `119 / 120` faces) | Emulator-tested (Android 16) |
+| **Held-Out Acceptance — Adverse Unusable (Android 16, `N=20`)** | **0 / 20 (0.0%)** false accepts (**100.0%** safely rejected) | Emulator-tested (Android 16) |
+| **Held-Out Acceptance — Hard Negatives (Android 16, `N=40`)** | **0 / 40 (0.0%)** false captures (**100.0%** rejected) | Emulator-tested (Android 16) |
+| **Interactive 3D Virtual-Camera Simulator E2E (JVM / Android 16)** | **10 / 10** JVM (`4.00 px` err, `0/6` neg FP); **5 / 5** Android 16 (`4.22 px` err, `0/6` neg FP, `4/4` illegal rejected) | JVM + Emulator-tested |
+| **Bundled ONNX Recall@IoU 0.50 — Distant Cube Recovery (`N=130`)** | **92.3%** (`120 / 130`, up from `48.5%` / `63 / 130` baseline) | Integration-tested (ORT CPU 2T) |
 | **Bundled ONNX Recall@IoU 0.50 — Held-Out Real Photos (`N=285`)** | **94.39%** (`269 / 285`, Mean IoU `0.8336`) | Integration-tested (ORT CPU 2T) |
-| **Bundled ONNX Recall@IoU 0.50 — E2E 6-Face Views (`N=3,000`)** | **96.57%** (`2,897 / 3,000`) | Integration-tested (ORT CPU 2T) |
-| **Sticker Color Accuracy (on detected faces, `N=189` tough 3D scenes)** | **91.89%** (`98.8%` clean stickered, `94.9%` stickerless, `100%` clutter) | Integration-tested (Kotlin Production) |
-| **Invalid-State Rejection Rate (Rust + Kotlin)** | **100.0%** (`200 / 200` rejected in both Rust and Kotlin) | Unit + Integration-tested |
-| **Hard-Negative Auto-Capture FPR (Real Android OpenCV + ONNX)** | **0.00%** (`0 / 40` across 8 adversarial non-cube classes) | Emulator-tested (Android 16) |
-| **Hard-Negative Auto-Capture FPR (Pure-Kotlin JVM Fallback)** | **1.20%** (`6 / 500`, 5 laptop keyboards + 1 Mondrian grid) | Integration-tested (JVM Fallback) |
-| **E2E 6-Face Solve Success — JVM Fallback (`N=500` randomized 3D cubes)** | **7.40%** (`37 / 500`, up from `2.20%` baseline; **37/37 = 100%** accurate once all 6 faces captured) | Integration-tested (Kotlin + Rust) |
-| **E2E 6-Face Face Capture — Android OpenCV+ONNX (`30` hard tilted sessions)** | **50.56%** (`91 / 180` faces, up from `39.4%` baseline; `0 / 30` completed all 6 due to oblique multi-face OpenCV contour merging) | Emulator-tested (Android 16) |
-| **E2E Clean 6-Face Full Chain — Android ONNX+OpenCV+Rust JNI** | **1 / 1 passed** (6/6 randomized faces → exact 54-sticker match → 20 HTM Rust solve in `10 ms` → ground-truth replay verified) | Emulator-tested (Android 16) |
-| **AR Live Tracking Lock Rate (8 Sequences, `320` frames)** | **100%** on zoom, occlusion, lighting shift; **97.5%** smooth rotation; **87.5%** live `R'` turn (**auto-verified at frame 24**) | Emulator-tested (Android 16) |
+| **Invalid-State Rejection Rate (Rust + Kotlin + Android)** | **100.0%** (`200 / 200` Rust & Kotlin; `4 / 4` Android simulator QA) | Unit + Integration + Emulator |
+| **Hard-Negative Auto-Capture FPR (Pure-Kotlin JVM Fallback)** | **1.60%** (`8 / 500`, `0 / 40 = 0.00%` on real Android OpenCV + ONNX) | Integration-tested (JVM Fallback) |
+| **Preserved `e2e_500` — JVM Fallback (`N=500`, `169` unclipped)** | **12.60%** (`63 / 500` overall; `37.3%` of unclipped; up from `2.2%` baseline; **63/63 = 100%** accurate) | Integration-tested (Kotlin + Rust) |
+| **Preserved `e2e_500` 30-Session — Android OpenCV+ONNX+MBv3** | **80.00%** faces (`144 / 180`, up from `39.4%` baseline), **5 / 30** all-6 exact solved (`5 / 5 = 100%`, Rust JNI `1.13 ms`) | Emulator-tested (Android 16) |
+| **AR Live Tracking Lock Rate (8 Sequences, `320` frames)** | **100%** on rotation, zoom, occlusion (`0`-frame reacquire), lighting shift; **90.0%** live `R'` turn (**confirmed frame 24**) | Emulator-tested (Android 16) |
 | **Host Rust Solver Latency (`N=1,200`, i7-7700)** | Avg **`9.70 ms`**, P50 **`4.45 ms`**, P95 **`22.20 ms`** | Integration-tested (Host CPU) |
-| **Android Emulator ONNX + OpenCV Frame Latency (`360×640`)** | ONNX Avg **`28.20 ms`** (P95 `33.48 ms`); Full Frame Avg **`68.43 ms`** (P95 `122.49 ms`) | Emulator-tested (x86_64 SwiftShader) |
+| **Android Emulator Hybrid Frame Latency (`360×640`)** | ONNX Avg **`33.04 ms`** (P95 `39.18 ms`); MBv3 **`17.77 ms`**; Full Frame Avg **`111.23 ms`**; Heap **`18.94 MB`** | Emulator-tested (x86_64 SwiftShader) |
 
 > **Honesty & Scope Caveats:**
 > 1. Synthetic 3D PBR-shaded simulation results are **never** equivalent to physical real-world camera sensor behavior (autofocus hunting, rolling shutter, HDR tone-mapping, lens flare, physical IMU/gyroscope noise).
@@ -123,3 +124,10 @@ Executed in `SimulationPipelineE2ETest.phase1And5CrossVerifyAll1200LegalStates20
 | `app/src/test/kotlin/com/cubeguide/app/SimulationPipelineE2ETest.kt` | Phase 1/4/5/6 production Kotlin JVM simulation harness |
 | `app/src/androidTest/kotlin/com/cubeguide/app/SimulationAndroidE2ETest.kt` | Phase 6/7/8 real Android ONNX + OpenCV + Rust JNI + AR tracking instrumented suite |
 | `sim_qa/failure_gallery/` | 10 categorized failure contact sheets + 40 per-case annotated overlays |
+| `sim_qa/build_acceptance_benchmark.py` | Strictly held-out categorized acceptance benchmark generator (disjoint seeds `91M / 92M / 93M`) |
+| `sim_qa/eval_distant_recovery.py` | Idle two-stage distant-cube ONNX recovery evaluator (`0.46–0.72 m`) |
+| `sim_qa/classify_e2e_15_categories.py` | 15-category before/after E2E failure taxonomy classifier |
+| `app/src/main/kotlin/com/cubeguide/app/simulator/` | Live interactive 3D cube simulator + isolated pixel-only virtual camera bridge into `ScannerScreen` |
+| `app/src/test/kotlin/com/cubeguide/app/CategorizedAcceptanceE2ETest.kt` | Held-out JVM categorized acceptance suite (`60` Normal, `60` Challenging, `40` Adverse, `500` Hard Neg) |
+| `app/src/androidTest/kotlin/com/cubeguide/app/CategorizedAndroidAcceptanceTest.kt` | Real Android 16 held-out categorized acceptance suite (`20` Normal, `20` Challenging, `20` Adverse, `40` Hard Neg) |
+| `app/src/androidTest/kotlin/com/cubeguide/app/SimulatorAndBundledAiInstrumentedTest.kt` | Real Android 16 bundled MobileNetV3 + Simulator E2E + live Virtual Camera UI isolation suite |

@@ -2,9 +2,12 @@ package com.cubeguide.app
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Rule
 import org.junit.Test
@@ -18,13 +21,13 @@ class CubeGuideEndToEndUiTest {
 
     @Test
     fun homeToManualVerifySolveAndSettingsFlowWorks() {
-        // 1. Home screen renders brand wordmark and Start Scanning CTA
-        composeRule.onNodeWithText("CUBEGUIDE").assertIsDisplayed()
-        composeRule.onNodeWithText("Start Scanning").assertIsDisplayed()
+        // 1. Home screen renders brand wordmark and Scan my cube CTA
+        composeRule.onNodeWithText("CubeGuide").assertIsDisplayed()
+        composeRule.onNodeWithText("Scan my cube").assertIsDisplayed()
 
         // 2. Navigate to Settings and verify Rust JNI + Offline privacy diagnostics
         composeRule.onNodeWithContentDescription("Settings").performClick()
-        composeRule.onNodeWithText("Settings").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Settings").onFirst().assertIsDisplayed()
         composeRule.onNodeWithText("Automatic Move Verification").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Back").performClick()
 
@@ -34,7 +37,7 @@ class CubeGuideEndToEndUiTest {
         composeRule.onNodeWithContentDescription("Back").performClick()
 
         // 4. Open Manual Cube Setup -> Verification -> Scramble -> Continue -> Solve Config -> Solve
-        composeRule.onNodeWithText("Enter cube manually").performClick()
+        composeRule.onNodeWithText("Enter cube manually").performScrollTo().performClick()
         composeRule.onNodeWithText("Verify Cube").assertIsDisplayed()
         composeRule.onNodeWithText("Random Scramble").performClick()
         composeRule.onNodeWithText("Continue").performClick()

@@ -108,7 +108,8 @@ fun SimulatorScreen(
     onCycleSpeed: () -> Unit,
     onToggleQaDiagnostics: () -> Unit,
     onRunVirtualQa: () -> Unit,
-    onTestInvalidState: () -> Unit
+    onTestInvalidState: () -> Unit,
+    onOpenVirtualCameraScanner: () -> Unit = {}
 ) {
     val snap = state.engineSnapshot
     var selectedQuarterTurns by remember { mutableIntStateOf(1) } // 1 = CW, 3 = Prime, 2 = Double
@@ -202,15 +203,15 @@ fun SimulatorScreen(
 
         // Interactive 3D OpenGL ES Cube Viewport
         Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = CubeGuideColors.Surface1,
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
             border = BorderStroke(
                 width = 1.dp,
-                color = if (snap.isSolved) CubeGuideColors.SuccessGreen.copy(alpha = 0.5f) else CubeGuideColors.BorderSubtle
+                color = if (snap.isSolved) CubeGuideColors.SuccessGreen.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(275.dp)
+                .height(272.dp)
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 InteractiveCube3D(
@@ -223,16 +224,24 @@ fun SimulatorScreen(
                     oneShotDemo = true,
                     replayNonce = snap.animationNonce,
                     emeraldCelebrationHalo = snap.isSolved,
-                    interactive = true
+                    interactive = true,
+                    targetViewportFill = 0.55f,
+                    backgroundColor = com.cubeguide.app.ui.theme.CubeGuideTheme.extendedColors.stageBackgroundGl
                 )
-                Text(
-                    text = "Drag to orbit 3D cube",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = CubeGuideColors.TextMuted,
+                Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp)
-                )
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = "Drag to orbit",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
 
@@ -382,32 +391,35 @@ fun SimulatorScreen(
             }
         }
 
-        // Primary Simulator Actions: Scramble + Solve
+        // Primary Simulator Actions: Scramble (Tonal) + Solve (Primary)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            OutlinedButton(
+            androidx.compose.material3.FilledTonalButton(
                 onClick = onScramble,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                shape = MaterialTheme.shapes.small,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp)
                     .semantics { contentDescription = "Scramble Virtual Cube" }
             ) {
-                Icon(Icons.Outlined.Shuffle, contentDescription = null, tint = CubeGuideColors.TextPrimary, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Scramble", color = CubeGuideColors.TextPrimary)
+                Text("Scramble")
             }
 
             Button(
                 onClick = onSolve,
                 enabled = !state.isSolving && snap.isValid && !snap.isSolved,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = CubeGuideColors.AccentCyan,
-                    contentColor = CubeGuideColors.AccentCyanInk
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
                 ),
                 modifier = Modifier
                     .weight(1f)
@@ -415,7 +427,7 @@ fun SimulatorScreen(
                     .semantics { contentDescription = "Solve Virtual Cube" }
             ) {
                 if (state.isSolving) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = CubeGuideColors.AccentCyanInk)
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                 } else {
                     Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
@@ -446,25 +458,24 @@ fun SimulatorScreen(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "Face Turns (Standard Notation)",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = CubeGuideColors.TextPrimary
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(1 to "90° CW", 3 to "Prime '", 2 to "Double 2").forEach { (q, lbl) ->
                             FilterChip(
                                 selected = selectedQuarterTurns == q,
                                 onClick = { selectedQuarterTurns = q },
-                                label = { Text(lbl, fontSize = 11.sp) },
+                                label = { Text(lbl, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = CubeGuideColors.AccentCyan.copy(alpha = 0.22f),
-                                    selectedLabelColor = CubeGuideColors.AccentCyan
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             )
                         }
@@ -549,22 +560,18 @@ fun SimulatorScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
-                            onClick = onRunVirtualQa,
-                            enabled = !state.isRunningQa,
+                            onClick = onOpenVirtualCameraScanner,
+                            enabled = snap.isValid,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = CubeGuideColors.AccentCyan,
                                 contentColor = CubeGuideColors.AccentCyanInk
                             ),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = "Scan Virtual Cube in Real Scanner" }
                         ) {
-                            if (state.isRunningQa) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CubeGuideColors.AccentCyanInk)
-                                Spacer(Modifier.width(6.dp))
-                                Text("Running E2E QA...")
-                            } else {
-                                Text("Run Virtual Camera E2E QA")
-                            }
+                            Text("Scan in Real Scanner", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onTestInvalidState,
@@ -572,6 +579,22 @@ fun SimulatorScreen(
                             border = BorderStroke(1.dp, CubeGuideColors.WarningAmber.copy(alpha = 0.5f))
                         ) {
                             Text("Test Invalid", color = CubeGuideColors.WarningAmber)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onRunVirtualQa,
+                        enabled = !state.isRunningQa,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (state.isRunningQa) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CubeGuideColors.AccentCyan)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Running E2E QA...", color = CubeGuideColors.TextPrimary)
+                        } else {
+                            Text("Run Virtual Camera E2E QA", color = CubeGuideColors.TextPrimary)
                         }
                     }
 

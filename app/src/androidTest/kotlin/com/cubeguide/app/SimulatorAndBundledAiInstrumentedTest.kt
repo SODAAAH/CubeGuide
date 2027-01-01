@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.cubeguide.app.model.CubeState
@@ -217,20 +218,59 @@ class SimulatorAndBundledAiInstrumentedTest {
         composeRule.waitForIdle()
 
         // Open QA Diagnostics panel, test invalid-state detection, then Reset cleanly to SOLVED
-        composeRule.onNodeWithContentDescription("Toggle Virtual Camera QA Diagnostics").performClick()
+        composeRule.onNodeWithContentDescription("Toggle Virtual Camera QA Diagnostics").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Test Invalid").performClick()
+        composeRule.onNodeWithText("Test Invalid").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("INVALID").assertIsDisplayed()
+        composeRule.onNodeWithText("INVALID").performScrollTo().assertIsDisplayed()
 
-        composeRule.onAllNodesWithText("Reset").onFirst().performClick()
+        composeRule.onAllNodesWithText("Reset").onFirst().performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("SOLVED").assertIsDisplayed()
+        composeRule.onNodeWithText("SOLVED").performScrollTo().assertIsDisplayed()
 
         // Return cleanly to Home
-        composeRule.onNodeWithContentDescription("Back to Home").performClick()
+        composeRule.onNodeWithContentDescription("Back to Home").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Start Scanning").assertIsDisplayed()
+        composeRule.onNodeWithText("Scan my cube").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun simulatorLaunchesLiveVirtualCameraIntoRealScannerWithoutContaminatingPhysicalScan() {
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("Open 3D Cube Simulator").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        // Scramble virtual cube, open QA panel, launch live Virtual Camera inside the real ScannerScreen
+        composeRule.onNodeWithContentDescription("Scramble Virtual Cube").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("Toggle Virtual Camera QA Diagnostics").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("Scan Virtual Cube in Real Scanner").performScrollTo().performClick()
+
+        // Verify real ScannerScreen opens in isolated VIRTUAL CAMERA MODE (never binds physical CameraX)
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            composeRule.onAllNodesWithText("VIRTUAL CAMERA MODE").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("VIRTUAL CAMERA MODE").assertIsDisplayed()
+
+        // Enable Auto-Scan 6 so rendered RGB frames flow live through CubeFaceAnalyzer (ONNX + MBv3 + OpenCV)
+        composeRule.onNodeWithText("Auto-Scan 6").performClick()
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            composeRule.onAllNodesWithText("Auto: ON").fetchSemanticsNodes().isNotEmpty()
+        }
+        // Give real pipeline time to analyze live virtual frames & verify zero crash
+        Thread.sleep(1500L)
+        composeRule.waitForIdle()
+
+        // Leave to Home and re-enter physical scanner flow: VIRTUAL CAMERA MODE must be GONE (zero contamination)
+        composeRule.onNodeWithContentDescription("Close scanner").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Scan my cube").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertTrue(
+            "Physical scanner launch must never remain in virtual camera mode",
+            composeRule.onAllNodesWithText("VIRTUAL CAMERA MODE").fetchSemanticsNodes().isEmpty()
+        )
     }
 
     companion object {

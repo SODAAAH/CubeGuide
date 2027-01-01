@@ -2,6 +2,21 @@
 
 All notable changes to CubeGuide are documented here, reconstructed strictly from Git history, published GitHub releases, and verified local source. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] — 2027-01-01
+
+### Added
+- **Complete Material 3 Expressive Dark Theme redesign**: New centralized dark palette, deliberate varied shape hierarchy, offline tabular typography, reduced-motion aware spring specs (`Color.kt`, `Shape.kt`, `Type.kt`, `Motion.kt`, `Theme.kt`), and reusable components (`CubeGuideComponents.kt`). Wallpaper dynamic color is intentionally disabled to preserve AR cyan contrast (`>= 4.15:1` outlined contrast across all 6 sticker colors and rooms).
+- **Adaptive 4-destination navigation (`CubeGuideAdaptiveNavScaffold`)**: Persistent **Home**, **Practice**, **History**, and **Settings** navigation via `NavigationBar` (`<600dp`) and `NavigationRail` (`>=600dp`), automatically hidden during active Scanning, Verification, Solve Config, Live AR Solving, Solved, and Learn workflows.
+- **Unfinished solve resume (`HomeScreen`, `AppViewModel`)**: Genuine conditional **"Continue your solve"** card when saving and exiting mid-solve (`Save & Exit` / `Discard` / `Stay`), automatically cleared on completion.
+- **Interactive 3D Learn screen (`LearnScreen`)**: Upgraded from text-only reference cards to a live interactive 3D cube stage covering 8 beginner lessons (`Notation`, `Quarter`, `Inverse`, `Half-Turn`, `Whole Cube`, `Scanning`, `AR Arrows`, `Recovery`) with Replay and Speed controls.
+- **Redesigned Live AR Solving (`ArSolvingScreen`, `CurvedArrowOverlayRenderer`)**: Minimal top header (`CubeGuide` mark | `STEP X OF Y` + progress | options sheet icon), dominant unobstructed camera view, `#4EE3FF` cyan curved arrow with pure `#000000` outline, projected `180°` anchor badge on half-turns, suppressed arrows on hidden Back faces, distinct `#2DD4BF` teal whole-cube orbital arrow, elevated 3-column bottom instruction card (Notation | Plain English | expandable live 3D mini cube), distinct Previous/Pause/Next controls, and bottom verification status row.
+- **Redesigned supporting screens & QA tests**: Polished Scanner, Verification (color names + high-contrast low-confidence borders), Solve Config, Simulator, Solved (honest optimality badge + review sheet), History (mode filter chips + undo snackbar), and Settings (7 grouped sections, collapsed-by-default auto-scrolling diagnostics). Added `DesignSystemAndArGuidanceTest` (exhaustive 18 moves × 24 orientations = 432 checks) and `RedesignGalleryScreenshotTest` (42 screenshots).
+
+### Verified
+- Rust solver `--release` tests `8/8`, Kotlin JVM `125/125`, Android 16 emulator `17/17` core instrumented tests, signed `v1.5.0` Release APKs (`versionCode = 6`, uncompressed `.onnx` assets). See [CubeGuide_UI_Redesign_Report.md](CubeGuide_UI_Redesign_Report.md).
+
+---
+
 ## [1.4.0] — 2026-12-31
 
 ### Added

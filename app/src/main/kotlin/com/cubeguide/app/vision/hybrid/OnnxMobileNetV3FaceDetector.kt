@@ -3,7 +3,9 @@ package com.cubeguide.app.vision.hybrid
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import com.cubeguide.app.vision.camera.PixelRect
 import com.cubeguide.app.vision.tracking.PatchRgb
+import com.cubeguide.app.vision.tracking.Pt2D
 import java.io.File
 import java.nio.FloatBuffer
 import kotlin.math.min
@@ -109,6 +111,50 @@ object MobileNetV3OnnxPreprocess {
                     (rgb[i01 + 2].toInt() and 0xFF) * w01 +
                     (rgb[i11 + 2].toInt() and 0xFF) * w11
             }
+        }
+    }
+
+    /**
+     * Crops [roi] from [frame] into a compact RGB patch for ROI-guided MobileNetV3 inference.
+     */
+    fun cropRgbPatch(frame: PatchRgb, roi: PixelRect): PatchRgb? {
+        if (frame.width <= 0 || frame.height <= 0) return null
+        val x0 = roi.x.coerceIn(0, frame.width - 1)
+        val y0 = roi.y.coerceIn(0, frame.height - 1)
+        val x1 = (roi.x + roi.width).coerceIn(x0 + 1, frame.width)
+        val y1 = (roi.y + roi.height).coerceIn(y0 + 1, frame.height)
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if (cw < 32 || ch < 32) return null
+        val out = ByteArray(cw * ch * 3)
+        val src = frame.rgb
+        val rowBytes = cw * 3
+        val srcStride = frame.width * 3
+        for (y in 0 until ch) {
+            System.arraycopy(src, (y0 + y) * srcStride + x0 * 3, out, y * rowBytes, rowBytes)
+        }
+        return PatchRgb(cw, ch, out)
+    }
+
+    /**
+     * Maps ROI-relative neural face corner detections back into full-frame pixel coordinates.
+     */
+    fun mapDetectionsFromRoi(
+        roiDetections: List<NeuralFaceDetection>,
+        roi: PixelRect,
+        frameWidth: Int,
+        frameHeight: Int
+    ): List<NeuralFaceDetection> {
+        if (roiDetections.isEmpty()) return emptyList()
+        return roiDetections.map { det ->
+            det.copy(
+                cornersPx = det.cornersPx.map { pt ->
+                    Pt2D(
+                        x = (pt.x + roi.x).coerceIn(0.0, (frameWidth - 1).toDouble()),
+                        y = (pt.y + roi.y).coerceIn(0.0, (frameHeight - 1).toDouble())
+                    )
+                }
+            )
         }
     }
 }
@@ -291,6 +337,19 @@ class OnnxMobileNetV3FaceDetector(
                 emptyList()
             }
         }
+    }
+
+    fun detectInRoi(frame: PatchRgb, roi: PixelRect, maxFaces: Int = 3): List<NeuralFaceDetection> {
+        val cropped = MobileNetV3OnnxPreprocess.cropRgbPatch(frame, roi) ?: return emptyList()
+        val raw = detect(cropped, maxFaces = maxFaces)
+        if (raw.isEmpty()) return emptyList()
+        val clampedRoi = PixelRect(
+            x = roi.x.coerceIn(0, (frame.width - 1).coerceAtLeast(0)),
+            y = roi.y.coerceIn(0, (frame.height - 1).coerceAtLeast(0)),
+            width = cropped.width,
+            height = cropped.height
+        )
+        return MobileNetV3OnnxPreprocess.mapDetectionsFromRoi(raw, clampedRoi, frame.width, frame.height)
     }
 
     private fun copyAssetIfNeeded(ctx: Context, assetPath: String): File {

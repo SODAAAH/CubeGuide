@@ -100,28 +100,38 @@ fun SolvedScreen(
             }
         }
 
-        // Celebratory Spinning Solved 3D Cube with Emerald Halo Ring
-        Box(
+        // Restrained Solved 3D Cube Stage with Subtle Success Ring
+        val cs = MaterialTheme.colorScheme
+        val ext = com.cubeguide.app.ui.theme.CubeGuideTheme.extendedColors
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = cs.surfaceContainerLowest,
+            border = BorderStroke(1.dp, ext.success.copy(alpha = 0.35f)),
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
         ) {
-            Box(
-                modifier = Modifier
-                    .size(240.dp)
-                    .clip(CircleShape)
-                    .border(1.5.dp, CubeGuideColors.SuccessGreen.copy(alpha = 0.35f), CircleShape)
-            )
-            InteractiveCube3D(
-                cubeState = CubeState.SOLVED,
-                showColorblindGlyphs = showColorblindGlyphs,
-                ambientAutoSpin = true,
-                emeraldCelebrationHalo = true,
-                interactive = true,
-                modifier = Modifier.fillMaxSize()
-            )
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .size(216.dp)
+                        .clip(CircleShape)
+                        .border(1.5.dp, ext.success.copy(alpha = 0.28f), CircleShape)
+                )
+                InteractiveCube3D(
+                    cubeState = CubeState.SOLVED,
+                    showColorblindGlyphs = showColorblindGlyphs,
+                    ambientAutoSpin = true,
+                    emeraldCelebrationHalo = true,
+                    interactive = true,
+                    targetViewportFill = 0.56f,
+                    backgroundColor = ext.stageBackgroundGl,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
+
+        Spacer(Modifier.height(12.dp))
 
         // Solution Quality Honesty Badge
         val badgeColor = when (summary.optimality) {
@@ -182,39 +192,51 @@ fun SolvedScreen(
 
         Spacer(Modifier.height(16.dp))
 
-        // Primary CTA + Review Solution Button
+        // Primary CTA + Tonal Review Solution + Return Home
         Button(
             onClick = onScanAnother,
-            shape = RoundedCornerShape(28.dp),
+            shape = MaterialTheme.shapes.medium,
             colors = ButtonDefaults.buttonColors(
-                containerColor = CubeGuideColors.AccentCyan,
-                contentColor = CubeGuideColors.AccentCyanInk
+                containerColor = cs.primary,
+                contentColor = cs.onPrimary
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
+                .height(54.dp)
         ) {
             Icon(Icons.Outlined.CameraAlt, contentDescription = null, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "Scan Another Cube",
+                text = "Solve Another Cube",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
             )
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        OutlinedButton(
+        androidx.compose.material3.FilledTonalButton(
             onClick = { showReviewSheet = true },
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
+            shape = MaterialTheme.shapes.small,
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = cs.surfaceContainerHigh,
+                contentColor = cs.onSurface
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .height(48.dp)
         ) {
-            Icon(Icons.AutoMirrored.Outlined.ListAlt, contentDescription = null, tint = CubeGuideColors.TextPrimary, modifier = Modifier.size(18.dp))
+            Icon(Icons.AutoMirrored.Outlined.ListAlt, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Review Solution", color = CubeGuideColors.TextPrimary)
+            Text("Review Solution")
+        }
+
+        androidx.compose.material3.TextButton(
+            onClick = onDoneHome,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+        ) {
+            Text("Return Home", color = cs.onSurfaceVariant)
         }
     }
 

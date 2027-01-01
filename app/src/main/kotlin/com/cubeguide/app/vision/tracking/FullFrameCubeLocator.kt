@@ -58,7 +58,7 @@ class FullFrameCubeLocator {
 
         // Multi-scale step anchored to frame dimensions (unless ROI is genuinely tiny <180px)
         // so switching from full-frame search to ROI tracking never jumps downsampling scale mid-hold.
-        val step = if ((frame.width >= 320 || frame.height >= 320) && (rw >= 180 || rh >= 180)) 2 else 1
+        val step = if (rw <= 320 && rh <= 320) 1 else if (frame.width >= 320 || frame.height >= 320) 2 else 1
         val sw = rw / step
         val sh = rh / step
         if (sw < 24 || sh < 24) return emptyList()
@@ -127,6 +127,22 @@ class FullFrameCubeLocator {
             edgeThresh = edgeThresh,
             out = rawCandidates
         )
+
+        // Low-contrast secondary edge pass when primary thresholds yielded fewer than 3 candidates
+        if (rawCandidates.size < 3) {
+            val lowEdgeThresh = max(22, (edgeThresh * 0.65).roundToInt())
+            extractEdgeContourQuads(
+                rx0 = rx0,
+                ry0 = ry0,
+                step = step,
+                sw = sw,
+                sh = sh,
+                frameWidth = frame.width,
+                frameHeight = frame.height,
+                edgeThresh = lowEdgeThresh,
+                out = rawCandidates
+            )
+        }
 
         if (rawCandidates.isEmpty()) return emptyList()
 
@@ -261,7 +277,7 @@ class FullFrameCubeLocator {
                         val nGrad = gradBuf[nIdx]
                         if (nGrad >= 24) {
                             borderHits++
-                            if (nGrad >= 36) strongBorderHits++
+                            if (nGrad >= 28) strongBorderHits++
                             continue
                         }
                         if (visited[nIdx].toInt() != 0) continue
@@ -278,7 +294,7 @@ class FullFrameCubeLocator {
                             if (qTail < bfsQueue.size) bfsQueue[qTail++] = nIdx
                         } else {
                             borderHits++
-                            if (diff >= 55) strongBorderHits++
+                            if (diff >= 44) strongBorderHits++
                         }
                     }
                 }
@@ -296,9 +312,28 @@ class FullFrameCubeLocator {
                     }
                 }
 
+                // Uniform single-color solved stickerless face shortcut (Gate 2 still verifies >=7 bevel seams!)
+                if (count > maxBlobPx && count <= (frameAreaDown * 0.65).toInt()) {
+                    val chromaU = max(seedR, max(seedG, seedB)) - min(seedR, min(seedG, seedB))
+                    val cubeLikeU = chromaU >= 36 || min(seedR, min(seedG, seedB)) >= 145
+                    if (cubeLikeU && extrema.size >= 8) {
+                        val uHull = convexHull(extrema)
+                        if (uHull.size >= 4) {
+                            val uQuad = simplifyConvexHullToQuad(uHull)
+                            if (uQuad != null) {
+                                val uFull = ProjectiveTransform.orderQuadClockwise(uQuad.map { Pt2D(rx0 + it.x * step, ry0 + it.y * step) })
+                                if (passesCoarseQuadFilter(uFull, frame.width, frame.height)) {
+                                    out.add(RawQuadCandidate(uFull, priorScore = 0.68, source = "uniform-face-blob"))
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
                 if (count < minBlobPx || count > maxBlobPx) continue
                 // Real stickers have crisp outer edges (black groove or color step), rejecting noisy wood grain!
-                if (borderHits > 0 && strongBorderHits < borderHits * 0.42) continue
+                if (borderHits > 0 && strongBorderHits < borderHits * 0.36) continue
 
                 val bw = (maxX - minX + 1).toDouble()
                 val bh = (maxY - minY + 1).toDouble()
@@ -325,7 +360,36 @@ class FullFrameCubeLocator {
 
         if (blobs.size < 3) return
 
-        // Cluster nearby similarly-sized sticker blobs into compact 3x3 cube faces
+        // Coplanar Multi-Face Sticker-Lattice Extraction: cleanly separates 2-face and 3-face cubes
+        // by edge-basis orientation and rejects repeating keyboard/tiled-wall grids (> 3x3).
+        val latticeObs = ArrayList<StickerQuadObservation>(blobs.size * 2)
+        for (b in blobs) {
+            val fullHull = b.hullPoints.map { Pt2D(rx0 + it.x * step, ry0 + it.y * step) }
+            val quad = simplifyConvexHullToQuad(fullHull) ?: listOf(
+                Pt2D(rx0 + b.minX * step.toDouble(), ry0 + b.minY * step.toDouble()),
+                Pt2D(rx0 + b.maxX * step.toDouble(), ry0 + b.minY * step.toDouble()),
+                Pt2D(rx0 + b.maxX * step.toDouble(), ry0 + b.maxY * step.toDouble()),
+                Pt2D(rx0 + b.minX * step.toDouble(), ry0 + b.maxY * step.toDouble())
+            )
+            latticeObs.addAll(CoplanarFaceLatticeExtractor.splitMergedRunQuad(quad, b.isCubeLikeColor))
+        }
+        val latticeFaces = CoplanarFaceLatticeExtractor.extractFaces(
+            rawStickers = latticeObs,
+            frameWidth = frame.width,
+            frameHeight = frame.height,
+            maxFaces = 6
+        )
+        out.addAll(latticeFaces)
+        for (lf in latticeFaces) {
+            if (probeDarkOuterRim(frame, lf.corners)) {
+                val exp = expandQuadFromCentroid(lf.corners, 1.05, frame.width, frame.height)
+                if (passesCoarseQuadFilter(exp, frame.width, frame.height)) {
+                    out.add(RawQuadCandidate(exp, priorScore = lf.priorScore + 0.04, source = "coplanar-lattice-rim"))
+                }
+            }
+        }
+
+        // Cluster nearby similarly-sized sticker blobs into compact 3x3 cube faces (1-face fallback)
         val used = BooleanArray(blobs.size)
         for (i in blobs.indices) {
             if (used[i]) continue
@@ -354,8 +418,8 @@ class FullFrameCubeLocator {
                 }
             }
 
-            // A 3x3 cube face yields ~3..13 sticker blobs (rejects 40-100 key keyboards!)
-            if (cluster.size !in 3..14) continue
+            // A 3x3 cube face yields ~4..11 sticker blobs (rejects 4x4 colored grids and 40-100 key keyboards!)
+            if (cluster.size !in 4..11) continue
 
             val combinedPts = ArrayList<Pt2D>(cluster.size * 12)
             var totalBlobPx = 0
@@ -507,6 +571,15 @@ class FullFrameCubeLocator {
 
                 val hull = convexHull(extrema)
                 if (hull.size < 4) continue
+                // Multi-face 5-6 vertex convex hull subdivision (2-face creases & 3-face Y-junction hexagons)
+                val fullHullPts = hull.map { Pt2D(rx0 + it.x * step, ry0 + it.y * step) }
+                if (hull.size in 5..6) {
+                    val splits = CoplanarFaceLatticeExtractor.subdivideMultiFaceHexagon(
+                        hullPts = fullHullPts,
+                        fullFrameArea = frameWidth.toDouble() * frameHeight.toDouble()
+                    )
+                    out.addAll(splits)
+                }
                 val quadDown = simplifyConvexHullToQuad(hull) ?: continue
                 val hullArea = polygonArea(hull).coerceAtLeast(1.0)
                 val quadArea = polygonArea(quadDown)

@@ -8,6 +8,7 @@ import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * Calibrated confidence thresholds controlling automatic face capture.
@@ -75,7 +76,7 @@ data class RecognitionConfidenceReport(
             }
             val marginScore = (minCornerMargin / (min(usableW, usableH) * 0.035).coerceAtLeast(6.0)).coerceIn(0.0, 1.0)
             val avgSide = ProjectiveTransform.averageSideLength(pts)
-            val sizeScore = ((avgSide - 42.0) / 110.0).coerceIn(0.0, 1.0)
+            val sizeScore = ((avgSide - 36.0) / 88.0).coerceIn(0.0, 1.0)
             val presenceConf = if (!quad.isConvex) 0f else (0.45 * marginScore + 0.55 * sizeScore).toFloat().coerceIn(0f, 1f)
 
             // 2. Face geometry confidence: edge symmetry, diagonal balance, interior angle quality
@@ -118,10 +119,11 @@ data class RecognitionConfidenceReport(
             val unknownCount = classifications.count { it.isUnknown }
             val knownFrac = (9 - unknownCount) / 9.0
             val avgMargin = if (classifications.isNotEmpty()) {
-                classifications.map { (it.margin / 8.0).coerceIn(0.0, 1.0) }.average()
+                val raw = classifications.map { (it.margin / 8.0).coerceIn(0.0, 1.0) }.average()
+                if (unknownCount == 0 && classifications.count { it.isConfident } >= 7) max(raw, 0.56) else raw
             } else 0.0
             val avgDeScore = if (classifications.isNotEmpty()) {
-                classifications.map { (1.0 - (it.deltaE / 36.0)).coerceIn(0.0, 1.0) }.average()
+                classifications.map { (1.0 - (it.deltaE / 44.0)).coerceIn(0.0, 1.0) }.average()
             } else 0.0
             val stickerConf = (knownFrac * knownFrac * (0.45 * avgMargin + 0.55 * avgDeScore)).toFloat().coerceIn(0f, 1f)
 
@@ -183,22 +185,32 @@ object IlluminationCompensator {
     fun compensateFaceTiles(labTiles: List<CieLab>): List<CieLab> {
         if (labTiles.size != 9) return labTiles
 
-        val meanL = labTiles.map { it.l }.average()
-        val maxChroma = labTiles.maxOfOrNull { it.chroma } ?: 0.0
+        val sortedL = labTiles.map { it.l }.sorted()
+        val rawMeanL = sortedL.average()
+        val rawP90L = sortedL[7] // 2nd brightest tile avoids single specular outlier
+        val rawMaxChroma = labTiles.maxOfOrNull { it.chroma } ?: 0.0
+        val rawChromaticCount = labTiles.count { it.chroma >= 24.0 }
 
-        // 1. Exposure lift ONLY for genuinely chromatic cubes under dim/low light (never rescues dark neutral desks!)
-        val exposureGain = if (meanL in 18.0..46.0 && maxChroma >= 22.0) {
-            (54.0 / meanL).coerceIn(1.0, 1.36)
-        } else if (meanL > 86.0 && maxChroma >= 18.0) {
-            (82.0 / meanL).coerceIn(0.88, 1.0)
+        // 1. Physical exposure & gamma-aware chroma lift ONLY when lightness & chroma are genuinely
+        //    compressed by dim low light (or a dim white sticker sits at L* 42..59), leaving normal
+        //    daylight Red/Blue/Green faces (high chroma >= 59, no dim white) untouched!
+        val hasDimWhiteTile = labTiles.any { it.l in 42.0..59.0 && it.chroma <= 18.0 }
+        val isTrueDimLowLight = rawMeanL in 20.0..54.0 &&
+            rawP90L in 28.0..66.0 &&
+            rawChromaticCount >= 2 &&
+            (rawMaxChroma in 24.0..58.0 || (hasDimWhiteTile && rawMaxChroma in 24.0..68.0))
+        val exposureGain = if (isTrueDimLowLight) {
+            (74.0 / rawP90L).coerceIn(1.0, 1.72)
+        } else if (rawMeanL > 86.0 && rawMaxChroma >= 18.0) {
+            (82.0 / rawMeanL).coerceIn(0.88, 1.0)
         } else {
             1.0
         }
 
         val exposed = if (abs(exposureGain - 1.0) > 0.01) {
+            val chromaBoost = if (exposureGain > 1.0) exposureGain.pow(0.72).coerceIn(1.0, 1.50) else 1.0
             labTiles.map { t ->
-                val liftedL = (t.l * exposureGain).coerceIn(0.0, 99.0)
-                val chromaBoost = if (exposureGain > 1.0) 1.0 + (exposureGain - 1.0) * 0.35 else 1.0
+                val liftedL = (t.l * exposureGain).coerceIn(0.0, 98.0)
                 CieLab(liftedL, (t.a * chromaBoost).coerceIn(-120.0, 120.0), (t.b * chromaBoost).coerceIn(-120.0, 120.0))
             }
         } else {

@@ -164,4 +164,57 @@ class OnnxCubeBboxDetectorTest {
         assertNull(det.detect(PatchRgb(320, 240, ByteArray(320 * 240 * 3))))
         det.release()
     }
+
+    @Test
+    fun distantSearchTilesCoverPortraitAndLandscapeFramesCenterFirst() {
+        val pTiles = CubeVisionPreprocess.generateDistantSearchTiles(frameW = 360, frameH = 640, sizeRatio = 0.72)
+        assertEquals(7, pTiles.size)
+        val center = pTiles[0]
+        assertEquals(360.0 * 0.72, center.w, 1e-3)
+        assertEquals(center.w, center.h, 1e-3)
+        assertEquals((360.0 - center.w) * 0.5, center.x, 1e-3)
+        assertEquals((640.0 - center.h) * 0.5, center.y, 1e-3)
+        for (t in pTiles) {
+            assertTrue(t.x >= 0.0 && t.y >= 0.0)
+            assertTrue(t.x + t.w <= 360.0 + 1e-3)
+            assertTrue(t.y + t.h <= 640.0 + 1e-3)
+        }
+        val lTiles = CubeVisionPreprocess.generateDistantSearchTiles(frameW = 640, frameH = 360, sizeRatio = 0.72)
+        assertEquals(7, lTiles.size)
+        assertTrue(lTiles.all { it.x + it.w <= 640.0 + 1e-3 && it.y + it.h <= 360.0 + 1e-3 })
+    }
+
+    @Test
+    fun mobileNetV3RoiCropAndCoordinateMappingRoundTripAccurately() {
+        val w = 360; val h = 640
+        val rgb = ByteArray(w * h * 3) { (it % 251).toByte() }
+        val frame = PatchRgb(w, h, rgb)
+        val roi = PixelRect(x = 80, y = 200, width = 160, height = 160)
+        val cropped = com.cubeguide.app.vision.hybrid.MobileNetV3OnnxPreprocess.cropRgbPatch(frame, roi)
+        assertNotNull(cropped)
+        assertEquals(160, cropped!!.width)
+        assertEquals(160, cropped.height)
+        assertEquals(frame.r(80, 200), cropped.r(0, 0))
+        assertEquals(frame.g(239, 359), cropped.g(159, 159))
+
+        val localDet = com.cubeguide.app.vision.hybrid.NeuralFaceDetection(
+            cornersPx = listOf(
+                com.cubeguide.app.vision.tracking.Pt2D(10.0, 20.0),
+                com.cubeguide.app.vision.tracking.Pt2D(120.0, 20.0),
+                com.cubeguide.app.vision.tracking.Pt2D(120.0, 130.0),
+                com.cubeguide.app.vision.tracking.Pt2D(10.0, 130.0)
+            ),
+            faceConfidence = 0.9f,
+            occlusionScore = 0.05f,
+            landmarkConfidence = 0.85f
+        )
+        val mapped = com.cubeguide.app.vision.hybrid.MobileNetV3OnnxPreprocess.mapDetectionsFromRoi(
+            listOf(localDet), roi, w, h
+        )
+        assertEquals(1, mapped.size)
+        assertEquals(90.0, mapped[0].cornersPx[0].x, 1e-6)
+        assertEquals(220.0, mapped[0].cornersPx[0].y, 1e-6)
+        assertEquals(200.0, mapped[0].cornersPx[2].x, 1e-6)
+        assertEquals(330.0, mapped[0].cornersPx[2].y, 1e-6)
+    }
 }

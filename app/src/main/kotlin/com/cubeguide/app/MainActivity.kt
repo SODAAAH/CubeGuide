@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -16,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cubeguide.app.ui.AppScreen
 import com.cubeguide.app.ui.AppViewModel
+import com.cubeguide.app.ui.components.CubeGuideAdaptiveNavScaffold
+import com.cubeguide.app.ui.components.PrimaryDestination
 import com.cubeguide.app.ui.screens.ArSolvingScreen
 import com.cubeguide.app.ui.screens.HistoryScreen
 import com.cubeguide.app.ui.screens.HomeScreen
@@ -26,7 +29,6 @@ import com.cubeguide.app.ui.screens.SimulatorScreen
 import com.cubeguide.app.ui.screens.SolveConfigScreen
 import com.cubeguide.app.ui.screens.SolvedScreen
 import com.cubeguide.app.ui.screens.VerificationScreen
-import com.cubeguide.app.ui.theme.CubeGuideColors
 import com.cubeguide.app.ui.theme.CubeGuideTheme
 
 class MainActivity : ComponentActivity() {
@@ -40,7 +42,7 @@ class MainActivity : ComponentActivity() {
             CubeGuideTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = CubeGuideColors.BgBase
+                    color = MaterialTheme.colorScheme.background
                 ) {
                     CubeGuideAppRoot()
                 }
@@ -62,6 +64,7 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
     val arSolvingState by vm.arSolving.collectAsState()
     val solvedSummary by vm.solvedSummary.collectAsState()
     val simulatorState by vm.simulator.collectAsState()
+    val virtualCameraSource by vm.virtualCameraSource.collectAsState()
 
     BackHandler(enabled = screen != AppScreen.HOME) {
         when (screen) {
@@ -74,24 +77,32 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
         }
     }
 
-    when (screen) {
-        AppScreen.HOME -> HomeScreen(
-            preferences = preferences,
-            recentSolves = history,
-            onStartScanning = { vm.startNewScan() },
-            onOpenSimulator = { vm.openSimulator() },
-            onManualInput = { vm.openManualCubeSetup(scrambled = false) },
-            onOpenHistory = { vm.navigateTo(AppScreen.HISTORY) },
-            onOpenSettings = { vm.navigateTo(AppScreen.SETTINGS) },
-            onOpenLearn = { vm.navigateTo(AppScreen.LEARN) },
-            onDismissTip = { vm.dismissLightingTip() }
-        )
+    val primaryDest = PrimaryDestination.fromScreen(screen)
+    val contentBlock: @Composable () -> Unit = {
+        when (screen) {
+            AppScreen.HOME -> HomeScreen(
+                preferences = preferences,
+                recentSolves = history,
+                activeSolve = arSolvingState.takeIf { it.hasUnfinishedSolve },
+                onStartScanning = { vm.startNewScan() },
+                onOpenSimulator = { vm.openSimulator() },
+                onResumeSolve = vm::resumeActiveSolve,
+                onDiscardActiveSolve = vm::discardActiveSolve,
+                onManualInput = { vm.openManualCubeSetup(scrambled = false) },
+                onOpenHistory = { vm.navigateTo(AppScreen.HISTORY) },
+                onOpenSettings = { vm.navigateTo(AppScreen.SETTINGS) },
+                onOpenLearn = { vm.navigateTo(AppScreen.LEARN) },
+                onDismissTip = { vm.dismissLightingTip() }
+            )
 
-        AppScreen.SCANNER -> ScannerScreen(
+            AppScreen.SCANNER -> ScannerScreen(
             state = scannerState,
             thermalState = thermalState,
             runtimeProfile = runtimeProfile,
             showColorblindGlyphs = preferences.colorblindSymbols,
+            virtualCameraSource = virtualCameraSource,
+            onVirtualCameraFaceSelected = vm::setVirtualCameraPose,
+            onSwitchToPhysicalCamera = { vm.startNewScan() },
             onCameraInspected = vm::onCameraHardwareInspected,
             onHardwareInfo = vm::onScannerHardwareInfo,
             onAeAwbLocked = vm::setScannerAeAwbLocked,
@@ -159,7 +170,8 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             onDismissOrientationAssistant = vm::dismissOrientationAssistant,
             onRecalibrate = vm::recalibrateTracking,
             onRescan = { vm.startNewScan() },
-            onExit = { vm.navigateTo(AppScreen.HOME) }
+            onExit = { vm.discardActiveSolve() },
+            onSaveAndExit = { vm.saveAndExitArSolve() }
         )
 
         AppScreen.SOLVED -> SolvedScreen(
@@ -212,7 +224,26 @@ fun CubeGuideAppRoot(vm: AppViewModel = viewModel()) {
             onCycleSpeed = vm::simulatorCycleSpeed,
             onToggleQaDiagnostics = vm::simulatorToggleQaDiagnostics,
             onRunVirtualQa = vm::simulatorRunVirtualQa,
+            onOpenVirtualCameraScanner = vm::openVirtualCameraScannerFromSimulator,
             onTestInvalidState = vm::simulatorTestInvalidState
         )
+    }
+    }
+
+    if (primaryDest != null) {
+        CubeGuideAdaptiveNavScaffold(
+            currentDestination = primaryDest,
+            onSelectDestination = { dest ->
+                when (dest) {
+                    PrimaryDestination.HOME -> vm.navigateTo(AppScreen.HOME)
+                    PrimaryDestination.PRACTICE -> vm.openSimulator()
+                    PrimaryDestination.HISTORY -> vm.navigateTo(AppScreen.HISTORY)
+                    PrimaryDestination.SETTINGS -> vm.navigateTo(AppScreen.SETTINGS)
+                }
+            },
+            content = contentBlock
+        )
+    } else {
+        contentBlock()
     }
 }

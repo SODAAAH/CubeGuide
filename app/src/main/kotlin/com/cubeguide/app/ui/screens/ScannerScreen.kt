@@ -19,9 +19,12 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,10 +69,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -78,6 +84,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cubeguide.app.model.CubeColor
+import com.cubeguide.app.model.Face
+import com.cubeguide.app.simulator.VirtualCubeCameraFrameSource
 import com.cubeguide.app.system.AdaptiveRuntimeProfile
 import com.cubeguide.app.system.ThermalStateSnapshot
 import com.cubeguide.app.system.ThermalTier
@@ -90,12 +98,18 @@ import com.cubeguide.app.vision.tracking.CubeScanPipeline
 import com.cubeguide.app.vision.tracking.FaceOverlayStatus
 import com.cubeguide.app.vision.tracking.ManualCaptureDecision
 import com.cubeguide.app.vision.tracking.ObservedFaceAdjacency
+import com.cubeguide.app.vision.tracking.OpenCvInitializer
 import com.cubeguide.app.vision.tracking.ProjectiveTransform
 import com.cubeguide.app.vision.tracking.Pt2D
 import com.cubeguide.app.vision.tracking.RegisteredFaceRecord
 import com.cubeguide.app.vision.tracking.ScanFrameFeedback
 import com.cubeguide.app.vision.tracking.ScannerState
 import com.cubeguide.app.vision.tracking.TrackedFaceOverlay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.opencv.core.CvType
+import org.opencv.core.Mat
 import java.util.concurrent.Executors
 import kotlin.math.hypot
 
@@ -117,7 +131,10 @@ fun ScannerScreen(
     onManualRecordCaptured: (RegisteredFaceRecord, List<ObservedFaceAdjacency>) -> Unit,
     onManualCaptureRejected: (String) -> Unit,
     onOpenManualSetup: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    virtualCameraSource: VirtualCubeCameraFrameSource? = null,
+    onVirtualCameraFaceSelected: (Face, Boolean) -> Unit = { _, _ -> },
+    onSwitchToPhysicalCamera: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -135,7 +152,7 @@ fun ScannerScreen(
         permissionRequestedOnce = true
     }
 
-    if (!hasPermission) {
+    if (!hasPermission && virtualCameraSource == null) {
         CameraPermissionGate(
             permissionPreviouslyDenied = permissionRequestedOnce,
             onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
@@ -236,11 +253,97 @@ fun ScannerScreen(
         }
     }
 
+    var virtualTiltOblique by remember { mutableStateOf(false) }
+    var virtualAutoCycle by remember { mutableStateOf(false) }
+    var virtualSelectedFace by remember { mutableStateOf(Face.F) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(CubeGuideColors.BgBase)
     ) {
+        // Live Camera Feed: EITHER Virtual-Camera RGB frame source (pixel-only, zero GT injection)
+        // OR real physical CameraX PreviewView + ImageAnalysis.
+        if (virtualCameraSource != null) {
+            var virtualBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+
+            LaunchedEffect(virtualCameraSource, virtualAutoCycle, virtualTiltOblique) {
+                withContext(Dispatchers.Default) {
+                    OpenCvInitializer.ensureInitialized()
+                    val order = listOf(Face.F, Face.R, Face.B, Face.L, Face.U, Face.D)
+                    var faceIdx = 0
+                    var tick = 0L
+                    while (!isDisposed) {
+                        if (virtualAutoCycle && tick % 12L == 0L) {
+                            val nextFace = order[faceIdx % order.size]
+                            faceIdx++
+                            virtualSelectedFace = nextFace
+                            onVirtualCameraFaceSelected(nextFace, virtualTiltOblique)
+                        }
+                        if (!latestReconstructing) {
+                            val nowMs = System.currentTimeMillis()
+                            val packet = virtualCameraSource.nextFrame(nowMs)
+                            val p = packet.patch
+                            val argb = IntArray(p.width * p.height)
+                            var pi = 0
+                            for (i in argb.indices) {
+                                val r = p.rgb[pi++].toInt() and 0xFF
+                                val g = p.rgb[pi++].toInt() and 0xFF
+                                val b = p.rgb[pi++].toInt() and 0xFF
+                                argb[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                            }
+                            val bmp = android.graphics.Bitmap.createBitmap(
+                                argb,
+                                p.width,
+                                p.height,
+                                android.graphics.Bitmap.Config.ARGB_8888
+                            )
+                            val mat = Mat(p.height, p.width, CvType.CV_8UC3)
+                            val fb: ScanFrameFeedback?
+                            val adj: List<ObservedFaceAdjacency>
+                            try {
+                                mat.put(0, 0, p.rgb)
+                                fb = analyzer.analyzeRgbMat(
+                                    rgb = mat,
+                                    nowMs = nowMs,
+                                    maxCandidates = latestProfile.scannerMaxCandidates,
+                                    enableMultiScaleHalfPass = latestProfile.enableMultiScaleHalfPass,
+                                    runtimeProfile = latestProfile
+                                )
+                                adj = analyzer.observedAdjacencies()
+                            } finally {
+                                mat.release()
+                            }
+                            withContext(Dispatchers.Main) {
+                                if (!isDisposed) {
+                                    virtualBitmap = bmp.asImageBitmap()
+                                    if (fb != null) onFrameFeedback(fb, adj)
+                                }
+                            }
+                        }
+                        tick++
+                        delay(80L)
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { coords ->
+                        analyzer.updatePreviewViewport(coords.size.width, coords.size.height)
+                    }
+            ) {
+                virtualBitmap?.let { bmp ->
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = "Virtual Camera Feed",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        } else {
         // Full-bleed main 1x CameraX preview (zero fixed-box cropping; viewport size synced for FILL_CENTER mapping)
         AndroidView(
             modifier = Modifier
@@ -349,6 +452,7 @@ fun ScannerScreen(
                 previewView
             }
         )
+        }
 
         val feedback = state.liveFeedback
         val scanState = if (state.isReconstructing) {
@@ -381,52 +485,70 @@ fun ScannerScreen(
         ) {
             Surface(
                 color = CubeGuideColors.HudScrim,
-                border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
-                shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
+                shape = com.cubeguide.app.ui.theme.CubeGuideCustomShapes.TopBarDock,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            imageVector = Icons.Outlined.Close,
-                            contentDescription = "Close scanner",
-                            tint = CubeGuideColors.TextPrimary
-                        )
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        val headerText = if (state.rescanningSlotId != null) {
-                            val rec = state.registeredFaces[state.rescanningSlotId]
-                            val colorName = rec?.displayColor?.displayName ?: "Selected"
-                            "Rescanning $colorName Face"
-                        } else {
-                            "${state.capturedCount} / 6 FACES SCANNED"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Close scanner",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
                         }
-                        Text(
-                            text = headerText,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = CubeGuideColors.TextPrimary
-                        )
-                        Text(
-                            text = scannerStateLabel(scanState, state.isReconstructing) +
-                                if (state.aeAwbLocked) " • Exposure Locked" else "",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = accentColor
-                        )
-                    }
 
-                    IconButton(onClick = onToggleTorch, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            imageVector = if (state.torchEnabled) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
-                            contentDescription = if (state.torchEnabled) "Turn off flashlight" else "Turn on flashlight",
-                            tint = if (state.torchEnabled) CubeGuideColors.AccentCyan else CubeGuideColors.TextPrimary
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                        ) {
+                            val headerText = if (state.rescanningSlotId != null) {
+                                val rec = state.registeredFaces[state.rescanningSlotId]
+                                val colorName = rec?.displayColor?.displayName ?: "Selected"
+                                "Rescanning $colorName face"
+                            } else {
+                                "${state.capturedCount} of 6 faces scanned"
+                            }
+                            Text(
+                                text = headerText,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = scannerStateLabel(scanState, state.isReconstructing) +
+                                    if (state.aeAwbLocked) " • Exposure locked" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accentColor,
+                                maxLines = 1
+                            )
+                            Spacer(Modifier.height(5.dp))
+                            LinearProgressIndicator(
+                                progress = { (state.capturedCount / 6f).coerceIn(0f, 1f) },
+                                color = if (state.capturedCount >= 6) CubeGuideColors.SuccessGreen else MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.75f)
+                                    .height(4.dp)
+                                    .clip(MaterialTheme.shapes.extraSmall)
+                            )
+                        }
+
+                        IconButton(onClick = onToggleTorch, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                imageVector = if (state.torchEnabled) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
+                                contentDescription = if (state.torchEnabled) "Turn off flashlight" else "Turn on flashlight",
+                                tint = if (state.torchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
@@ -457,17 +579,16 @@ fun ScannerScreen(
                 else -> CubeGuideColors.TextPrimary
             }
             Surface(
-                shape = RoundedCornerShape(20.dp),
+                shape = MaterialTheme.shapes.small,
                 color = CubeGuideColors.HudScrim,
-                border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
                 modifier = Modifier.padding(horizontal = 20.dp)
             ) {
                 Text(
                     text = bannerText,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = pillColor,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                 )
             }
         }
@@ -512,11 +633,10 @@ fun ScannerScreen(
             }
         }
 
-        // Bottom Frosted Thumb-Zone Unique-Face Progress Sheet
+        // Bottom Material 3 Tonal Unique-Face Progress Dock
         Surface(
-            color = CubeGuideColors.HudScrim,
-            border = BorderStroke(1.dp, CubeGuideColors.HudScrimRim),
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = com.cubeguide.app.ui.theme.CubeGuideCustomShapes.BottomDock,
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
@@ -674,8 +794,8 @@ fun ScannerScreen(
                                 onResetAllFaces()
                             }
                         },
-                        shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -683,7 +803,7 @@ fun ScannerScreen(
                         Icon(
                             imageVector = Icons.Outlined.Refresh,
                             contentDescription = null,
-                            tint = CubeGuideColors.TextPrimary,
+                            tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
@@ -693,7 +813,7 @@ fun ScannerScreen(
                                 state.capturedCount > 0 -> "Undo Last"
                                 else -> "Reset"
                             },
-                            color = CubeGuideColors.TextPrimary
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
@@ -708,10 +828,10 @@ fun ScannerScreen(
                                     onManualCaptureRejected(decision.reason)
                             }
                         },
-                        shape = RoundedCornerShape(24.dp),
+                        shape = MaterialTheme.shapes.medium,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (canCapture) CubeGuideColors.AccentCyan else CubeGuideColors.Surface2,
-                            contentColor = if (canCapture) CubeGuideColors.AccentCyanInk else CubeGuideColors.TextSecondary
+                            containerColor = if (canCapture) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = if (canCapture) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                         ),
                         modifier = Modifier
                             .weight(1.25f)
@@ -723,7 +843,96 @@ fun ScannerScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("Capture Now")
+                        Text("Capture")
+                    }
+                }
+            }
+        }
+
+        // Top-level Virtual Camera controls overlay (rendered above DynamicMultiFaceOverlay & HUD scrims)
+        if (virtualCameraSource != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 86.dp, start = 12.dp, end = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CubeGuideColors.HudScrim,
+                    border = BorderStroke(1.dp, CubeGuideColors.AccentCyan.copy(alpha = 0.65f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "VIRTUAL CAMERA MODE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CubeGuideColors.AccentCyan
+                        )
+                        Text(
+                            text = "Use Real Camera",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CubeGuideColors.TextSecondary,
+                            modifier = Modifier.clickable { onSwitchToPhysicalCamera() }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (virtualAutoCycle) CubeGuideColors.AccentCyan else CubeGuideColors.HudScrim,
+                        border = BorderStroke(1.dp, CubeGuideColors.AccentCyan.copy(alpha = 0.5f)),
+                        modifier = Modifier.clickable { virtualAutoCycle = !virtualAutoCycle }
+                    ) {
+                        Text(
+                            text = if (virtualAutoCycle) "Auto: ON" else "Auto-Scan 6",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (virtualAutoCycle) CubeGuideColors.AccentCyanInk else CubeGuideColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (virtualTiltOblique) CubeGuideColors.WarningAmber else CubeGuideColors.HudScrim,
+                        border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                        modifier = Modifier.clickable {
+                            virtualTiltOblique = !virtualTiltOblique
+                            onVirtualCameraFaceSelected(virtualSelectedFace, virtualTiltOblique)
+                        }
+                    ) {
+                        Text(
+                            text = "Tilt",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (virtualTiltOblique) CubeGuideColors.BgBase else CubeGuideColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                    listOf(Face.F, Face.R, Face.B, Face.L, Face.U, Face.D).forEach { f ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (virtualSelectedFace == f) CubeGuideColors.AccentCyan.copy(alpha = 0.25f) else CubeGuideColors.HudScrim,
+                            border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                            modifier = Modifier.clickable {
+                                virtualAutoCycle = false
+                                virtualSelectedFace = f
+                                onVirtualCameraFaceSelected(f, virtualTiltOblique)
+                            }
+                        ) {
+                            Text(
+                                text = f.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CubeGuideColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }

@@ -27,10 +27,10 @@ import kotlin.math.sin
  * (White, Yellow, Blue, Green, Red, Orange) as well as bright rooms and dark low-light backgrounds.
  */
 object ArrowContrastMetrics {
-    val ELECTRIC_CYAN_CORE = floatArrayOf(0.370f, 0.890f, 1.000f)  // #5EE3FF high-luminance electric cyan
-    val WHOLE_CUBE_EMERALD = floatArrayOf(0.220f, 0.920f, 0.805f)  // #38EBCD vivid whole-cube emerald-teal
-    val WARNING_AMBER = floatArrayOf(0.990f, 0.710f, 0.120f)       // #FCB51F bold undo amber
-    val OBSIDIAN_OUTLINE = floatArrayOf(0.000f, 0.000f, 0.000f)    // #000000 pure ink contrast border (>=4.2:1 vs Blue, >=4.5:1 vs Red, 21:1 vs White)
+    val ELECTRIC_CYAN_CORE = floatArrayOf(0.306f, 0.890f, 1.000f)  // #4EE3FF high-luminance electric cyan
+    val WHOLE_CUBE_EMERALD = floatArrayOf(0.176f, 0.831f, 0.749f)  // #2DD4BF vivid whole-cube teal
+    val WARNING_AMBER = floatArrayOf(1.000f, 0.769f, 0.467f)       // #FFC477 bold undo amber
+    val OBSIDIAN_OUTLINE = floatArrayOf(0.000f, 0.000f, 0.000f)    // #000000 pure ink contrast contour (>=4.15:1 vs all 6 sticker colors)
 
     fun relativeLuminance(rgb: FloatArray): Double {
         fun lin(c: Float): Double {
@@ -189,64 +189,64 @@ class CurvedArrowOverlayRenderer(
 
         // Cube corner diagonal radius = 0.0285 * sqrt(2) = 0.0403 m.
         // Keep arrow inner edge >= 0.0403 m so ZERO triangles ever intersect the cube body!
-        val segs = if (useEnhanced) 32 else 18
+        val segs = if (useEnhanced) 36 else 20
         val (qBuf, qCount) = buildCurvedRibbonArrow(
-            radius = 0.0432f,
-            ribbonHalfWidth = 0.0024f,
-            sweepDeg = 112f,
+            radius = 0.0438f,
+            ribbonHalfWidth = 0.0029f,
+            sweepDeg = 122f,
             doubleHead = false,
             segments = segs
         )
         quarterArrowBuf = qBuf
         quarterArrowVertexCount = qCount
         val (qOutBuf, qOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0432f,
-            ribbonHalfWidth = 0.0024f,
-            sweepDeg = 112f,
+            radius = 0.0438f,
+            ribbonHalfWidth = 0.0029f,
+            sweepDeg = 122f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.0007f
+            outlineExpand = 0.0012f
         )
         quarterOutlineBuf = qOutBuf
         quarterOutlineVertexCount = qOutCount
 
         val (hBuf, hCount) = buildCurvedRibbonArrow(
-            radius = 0.0438f,
-            ribbonHalfWidth = 0.0024f,
-            sweepDeg = 186f,
-            doubleHead = false,
+            radius = 0.0442f,
+            ribbonHalfWidth = 0.0029f,
+            sweepDeg = 192f,
+            doubleHead = true,
             segments = segs
         )
         halfArrowBuf = hBuf
         halfArrowVertexCount = hCount
         val (hOutBuf, hOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0438f,
-            ribbonHalfWidth = 0.0024f,
-            sweepDeg = 186f,
-            doubleHead = false,
+            radius = 0.0442f,
+            ribbonHalfWidth = 0.0029f,
+            sweepDeg = 192f,
+            doubleHead = true,
             segments = segs,
-            outlineExpand = 0.0007f
+            outlineExpand = 0.0012f
         )
         halfOutlineBuf = hOutBuf
         halfOutlineVertexCount = hOutCount
 
         // Distinct wider orbital arrow for Whole-Cube Rotation (centered at cube origin, not a single layer!)
         val (wBuf, wCount) = buildCurvedRibbonArrow(
-            radius = 0.0505f,
-            ribbonHalfWidth = 0.0030f,
-            sweepDeg = 155f,
+            radius = 0.0510f,
+            ribbonHalfWidth = 0.0033f,
+            sweepDeg = 158f,
             doubleHead = false,
             segments = segs
         )
         wholeCubeArrowBuf = wBuf
         wholeCubeArrowVertexCount = wCount
         val (wOutBuf, wOutCount) = buildCurvedRibbonArrow(
-            radius = 0.0505f,
-            ribbonHalfWidth = 0.0030f,
-            sweepDeg = 155f,
+            radius = 0.0510f,
+            ribbonHalfWidth = 0.0033f,
+            sweepDeg = 158f,
             doubleHead = false,
             segments = segs,
-            outlineExpand = 0.0009f
+            outlineExpand = 0.0012f
         )
         wholeCubeOutlineBuf = wOutBuf
         wholeCubeOutlineVertexCount = wOutCount
@@ -543,9 +543,9 @@ class CurvedArrowOverlayRenderer(
             } else {
                 0f
             }
-            val startDeg = -sweepDeg * 0.5f - angularPadDeg
-            val bodyEndDeg = -sweepDeg * 0.5f + sweepDeg * (if (doubleHead) 0.68f else 0.78f)
-            val finalTipDeg = sweepDeg * 0.5f + angularPadDeg * 1.35f
+            val startDeg = -sweepDeg * 0.5f - angularPadDeg * 0.6f
+            val bodyEndDeg = -sweepDeg * 0.5f + sweepDeg * (if (doubleHead) 0.56f else 0.72f)
+            val finalTipDeg = sweepDeg * 0.5f + angularPadDeg * 0.9f
 
             val radialBaseHalf = ribbonHalfWidth * 1.18f
             val axialBaseHalf = ribbonHalfWidth * 0.68f
@@ -629,8 +629,8 @@ class CurvedArrowOverlayRenderer(
                 headRadialHalf: Float,
                 headAxialHalf: Float
             ) {
-                val ab = ((baseDeg - angularPadDeg * 0.5f) * PI / 180.0).toFloat()
-                val at = ((tipDeg + angularPadDeg * 0.85f) * PI / 180.0).toFloat()
+                val ab = ((baseDeg - angularPadDeg * 0.25f) * PI / 180.0).toFloat()
+                val at = ((tipDeg + angularPadDeg * 0.65f) * PI / 180.0).toFloat()
                 val cb = cos(ab); val sb = sin(ab)
                 val ct = cos(at); val st = sin(at)
 
@@ -675,12 +675,13 @@ class CurvedArrowOverlayRenderer(
             }
 
             if (doubleHead) {
-                val head1End = bodyEndDeg + sweepDeg * 0.12f
-                val head2Base = head1End + 6f
-                addVolumetricHead(bodyEndDeg, head1End, 0.68f, 0.80f, ribbonHalfWidth * 1.90f, ribbonHalfWidth * 1.12f)
-                addVolumetricHead(head2Base, finalTipDeg, 0.86f, 1.00f, ribbonHalfWidth * 1.95f, ribbonHalfWidth * 1.15f)
+                // Two cleanly separated forward arrowheads so outlines never merge into flat squares
+                val head1End = bodyEndDeg + sweepDeg * 0.145f
+                val head2Base = head1End + 14f
+                addVolumetricHead(bodyEndDeg, head1End, 0.62f, 0.76f, ribbonHalfWidth * 2.15f, ribbonHalfWidth * 1.15f)
+                addVolumetricHead(head2Base, finalTipDeg, 0.84f, 1.00f, ribbonHalfWidth * 2.25f, ribbonHalfWidth * 1.20f)
             } else {
-                addVolumetricHead(bodyEndDeg, finalTipDeg, 0.80f, 1.0f, ribbonHalfWidth * 1.95f, ribbonHalfWidth * 1.15f)
+                addVolumetricHead(bodyEndDeg, finalTipDeg, 0.74f, 1.0f, ribbonHalfWidth * 2.30f, ribbonHalfWidth * 1.22f)
             }
 
             val arr = verts.toFloatArray()

@@ -321,22 +321,7 @@ class ArCubeTracker(
         if (frameAction == com.cubeguide.app.vision.hybrid.HybridFrameAction.TRACK_WITH_OPTICAL_FLOW && flowResult != null) {
             rawCandidates.add(flowResult.corners)
         } else {
-            // Stage A: Periodic Shared MobileNetV3-Small FP32 Face + 4-Corner Detection (when validated weights loaded)
-            if (runtimeProfile?.allowNeuralInference != false &&
-                neuralDetector != null &&
-                (neuralDetector.status.isModelLoaded ||
-                    (neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector)?.ensureLoaded() == true)
-            ) {
-                val needed = w * h * 3
-                if (rgbBytesScratch.size < needed) rgbBytesScratch = ByteArray(needed)
-                rgb.get(0, 0, rgbBytesScratch)
-                val neuralFaces = neuralDetector.detect(PatchRgb(w, h, rgbBytesScratch), maxFaces = 3)
-                for (nf in neuralFaces) {
-                    rawCandidates.add(nf.cornersPx)
-                }
-            }
-
-            // Stage B: Cooldown-gated Stage-0 ONNX whole-cube ROI guide (when acquiring/lost & loaded) + OpenCV multi-cue discovery
+            // Stage A: Cooldown-gated Stage-0 ONNX whole-cube ROI guide (when acquiring/lost & loaded)
             val effectiveRoiRect = if (prevQuadBounds == null &&
                 runtimeProfile?.allowNeuralInference != false &&
                 cubeBboxDetector?.status?.isModelLoaded == true
@@ -346,7 +331,11 @@ class ArCubeTracker(
                     if (rgbBytesScratch.size < needed) rgbBytesScratch = ByteArray(needed)
                     rgb.get(0, 0, rgbBytesScratch)
                     val tOnnx = System.nanoTime()
-                    val det = cubeBboxDetector.detect(PatchRgb(w, h, rgbBytesScratch), useZoom = true)
+                    val det = cubeBboxDetector.detect(
+                        PatchRgb(w, h, rgbBytesScratch),
+                        useZoom = true,
+                        enableDistantRecovery = false
+                    )
                     lastOnnxLatencyMs = (System.nanoTime() - tOnnx) / 1_000_000.0
                     lastOnnxRunMs = nowMs
                     lastOnnxBox = det
@@ -370,6 +359,35 @@ class ArCubeTracker(
             } else {
                 searchRect
             }
+
+            // Stage B: Shared MobileNetV3-Small FP32 Face + 4-Corner Detection (ROI-guided for small cubes)
+            val neuralFacesPts = ArrayList<List<Pt2D>>(3)
+            if (runtimeProfile?.allowNeuralInference != false &&
+                neuralDetector != null &&
+                (neuralDetector.status.isModelLoaded ||
+                    (neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector)?.ensureLoaded() == true)
+            ) {
+                val needed = w * h * 3
+                if (rgbBytesScratch.size < needed) rgbBytesScratch = ByteArray(needed)
+                rgb.get(0, 0, rgbBytesScratch)
+                val fullPatch = PatchRgb(w, h, rgbBytesScratch)
+                val mbv3 = neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector
+                val neuralFaces = if (mbv3 != null &&
+                    (effectiveRoiRect.width < w * 0.7 || effectiveRoiRect.height < h * 0.7)
+                ) {
+                    mbv3.detectInRoi(
+                        fullPatch,
+                        PixelRect(effectiveRoiRect.x, effectiveRoiRect.y, effectiveRoiRect.width, effectiveRoiRect.height),
+                        maxFaces = 3
+                    ).ifEmpty { neuralDetector.detect(fullPatch, maxFaces = 3) }
+                } else {
+                    neuralDetector.detect(fullPatch, maxFaces = 3)
+                }
+                for (nf in neuralFaces) {
+                    neuralFacesPts.add(nf.cornersPx)
+                }
+            }
+
             val roi = Mat(rgb, effectiveRoiRect)
             var foundAny = false
             try {
@@ -385,6 +403,8 @@ class ArCubeTracker(
             } finally {
                 roi.release()
             }
+            // Add neural face quads as fallback/supplement after refined OpenCV/lattice quads
+            rawCandidates.addAll(neuralFacesPts)
             val fullFrameRect = Rect(0, 0, w, h)
             if (!foundAny && effectiveRoiRect != fullFrameRect) {
                 val fullRoi = Mat(rgb, fullFrameRect)

@@ -73,6 +73,9 @@ class CubeFaceAnalyzer(
     private var lastOnnxBox: com.cubeguide.app.vision.hybrid.CubeBboxDetection? = null
     private var lastOnnxBoxMs: Long = 0L
     private var lastOnnxLatencyMs: Double = -1.0
+    private var lastNeuralRunMs: Long = 0L
+    private var lastNeuralQuads: List<RawQuadCandidate> = emptyList()
+    private var lastNeuralQuadsMs: Long = 0L
 
     @Volatile var previewWidth: Int = 0
     @Volatile var previewHeight: Int = 0
@@ -234,6 +237,7 @@ class CubeFaceAnalyzer(
             }
         }
 
+        var usedOnnxRoi = false
         var rawQuads = if (flowAction == com.cubeguide.app.vision.hybrid.HybridFrameAction.TRACK_WITH_OPTICAL_FLOW && flowResult != null) {
             listOf(
                 RawQuadCandidate(
@@ -243,35 +247,25 @@ class CubeFaceAnalyzer(
                 )
             )
         } else {
-            val neuralQuads = if (runtimeProfile?.allowNeuralInference != false &&
-                neuralDetector != null &&
-                (neuralDetector.status.isModelLoaded ||
-                    (neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector)?.ensureLoaded() == true)
-            ) {
-                val needed = w * h * 3
-                if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
-                rgb.get(0, 0, fullFrameRgbScratch)
-                neuralDetector.detect(PatchRgb(w, h, fullFrameRgbScratch), maxFaces = 3).map { nf ->
-                    RawQuadCandidate(
-                        corners = nf.cornersPx,
-                        priorScore = (nf.faceConfidence * nf.landmarkConfidence * (1f - nf.occlusionScore)).toDouble(),
-                        source = "mbv3-fp32-keypoints"
-                    )
-                }
-            } else {
-                emptyList()
-            }
+            // Stage 0: Whole-cube ONNX bbox localization first (idle-only distant-cube tile recovery!)
             var onnxUsed = false
+            var activeOnnxBox: com.cubeguide.app.vision.hybrid.CubeBboxDetection? = null
             val effectiveSearchRect = if (!usedRoi &&
                 runtimeProfile?.allowNeuralInference != false &&
                 cubeBboxDetector?.status?.isModelLoaded == true
             ) {
-                val activeBox = if ((nowMs - lastOnnxRunMs) >= ONNX_REDETECT_COOLDOWN_MS) {
+                val isIdleSearching = lastLoggedState == null || lastLoggedState == ScannerState.SEARCHING_FOR_CUBE
+                val cooldown = if (isIdleSearching && lastOnnxBox == null) ONNX_DISTANT_TILE_COOLDOWN_MS else ONNX_REDETECT_COOLDOWN_MS
+                val activeBox = if ((nowMs - lastOnnxRunMs) >= cooldown) {
                     val needed = w * h * 3
                     if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
                     rgb.get(0, 0, fullFrameRgbScratch)
                     val tOnnx = System.nanoTime()
-                    val det = cubeBboxDetector.detect(PatchRgb(w, h, fullFrameRgbScratch), useZoom = true)
+                    val det = cubeBboxDetector.detect(
+                        PatchRgb(w, h, fullFrameRgbScratch),
+                        useZoom = true,
+                        enableDistantRecovery = isIdleSearching
+                    )
                     lastOnnxLatencyMs = (System.nanoTime() - tOnnx) / 1_000_000.0
                     lastOnnxRunMs = nowMs
                     lastOnnxBox = det
@@ -282,19 +276,66 @@ class CubeFaceAnalyzer(
                 } else {
                     null
                 }
+                activeOnnxBox = activeBox
                 if (activeBox != null) {
                     onnxUsed = true
-                    com.cubeguide.app.vision.hybrid.CubeVisionPreprocess.expandToPixelRoi(
+                    val margin = if (activeBox.score >= 0.58f) ONNX_TIGHT_ROI_MARGIN else ONNX_ROI_MARGIN
+                    val roi = com.cubeguide.app.vision.hybrid.CubeVisionPreprocess.expandToPixelRoi(
                         box = activeBox,
                         bounds = fullVisibleRect,
-                        margin = ONNX_ROI_MARGIN
+                        margin = margin
                     )
+                    if (roi != fullVisibleRect) usedOnnxRoi = true
+                    roi
                 } else {
                     plan.searchRoi
                 }
             } else {
                 plan.searchRoi
             }
+
+            // Stage A: MobileNetV3-Small 4-corner keypoint detection (cooldown-gated + cached, ROI crop for small cubes)
+            val neuralQuads = if (runtimeProfile?.allowNeuralInference != false &&
+                neuralDetector != null &&
+                (neuralDetector.status.isModelLoaded ||
+                    (neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector)?.ensureLoaded() == true)
+            ) {
+                val shouldRunNeural = lastNeuralRunMs == 0L || (nowMs - lastNeuralRunMs) >= ONNX_REDETECT_COOLDOWN_MS
+                if (shouldRunNeural) {
+                    val needed = w * h * 3
+                    if (fullFrameRgbScratch.size < needed) fullFrameRgbScratch = ByteArray(needed)
+                    rgb.get(0, 0, fullFrameRgbScratch)
+                    val fullPatch = PatchRgb(w, h, fullFrameRgbScratch)
+                    val mbv3 = neuralDetector as? com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector
+                    val detectedFaces = if (activeOnnxBox != null && mbv3 != null &&
+                        max(activeOnnxBox.width, activeOnnxBox.height) < max(w, h) * 0.42
+                    ) {
+                        mbv3.detectInRoi(fullPatch, effectiveSearchRect, maxFaces = 3)
+                            .ifEmpty { neuralDetector.detect(fullPatch, maxFaces = 3) }
+                    } else {
+                        neuralDetector.detect(fullPatch, maxFaces = 3)
+                    }
+                    val fresh = detectedFaces.map { nf ->
+                        RawQuadCandidate(
+                            corners = nf.cornersPx,
+                            priorScore = (nf.faceConfidence * nf.landmarkConfidence * (1f - nf.occlusionScore)).toDouble(),
+                            source = "mbv3-fp32-keypoints"
+                        )
+                    }
+                    lastNeuralRunMs = nowMs
+                    lastNeuralQuads = fresh
+                    if (fresh.isNotEmpty()) lastNeuralQuadsMs = nowMs
+                    fresh
+                } else if (lastNeuralQuads.isNotEmpty() && (nowMs - lastNeuralQuadsMs) <= ONNX_BOX_CACHE_TTL_MS) {
+                    lastNeuralQuads
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+
+            // Stage B: Deterministic OpenCV + Coplanar Multi-Face Lattice extraction
             var cvQuads = detectCandidatesInRect(
                 fullRgb = rgb,
                 searchRect = effectiveSearchRect,
@@ -314,7 +355,34 @@ class CubeFaceAnalyzer(
                     enableMultiScaleHalfPass = enableMultiScaleHalfPass
                 )
             }
-            if (neuralQuads.isEmpty()) cvQuads else (neuralQuads + cvQuads)
+
+            // Confidence-aware fusion: boost refined geometric quads supported by neural detections,
+            // and keep unmatched neural face quads as fallback candidates.
+            if (neuralQuads.isEmpty()) {
+                cvQuads
+            } else {
+                val fused = ArrayList<RawQuadCandidate>(cvQuads.size + neuralQuads.size + 2)
+                for (cv in cvQuads) {
+                    val bestNeural = neuralQuads.maxOfOrNull { nq ->
+                        if (ProjectiveTransform.quadBoundsOverlapRatio(cv.corners, nq.corners) > 0.30) nq.priorScore else 0.0
+                    } ?: 0.0
+                    if (bestNeural > 0.0) {
+                        fused.add(cv.copy(priorScore = cv.priorScore + 0.35 * bestNeural, source = "hybrid-mbv3-snapped"))
+                    } else {
+                        fused.add(cv)
+                    }
+                }
+                for (nq in neuralQuads) {
+                    val matched = cvQuads.any { cv ->
+                        ProjectiveTransform.quadBoundsOverlapRatio(cv.corners, nq.corners) > 0.30
+                    }
+                    if (!matched) {
+                        fused.add(nq)
+                    }
+                }
+                fused.sortByDescending { it.priorScore }
+                fused
+            }
         }
 
         // When stably tracking, include the motion-predicted quad as a live-verified candidate
@@ -344,8 +412,8 @@ class CubeFaceAnalyzer(
         var faceCandidates = warpOpenCvCandidates(rgb, rawQuads, visibleBounds)
         var evaluatedAnyValid = hasVerifiedCandidate(faceCandidates)
 
-        // If fast ROI tracking found no Gate 1+2 verified cube, immediately run full-frame search!
-        if (usedRoi && !evaluatedAnyValid) {
+        // If fast ROI tracking OR tight ONNX ROI found no Gate 1+2 verified cube, immediately run full-frame search!
+        if ((usedRoi || usedOnnxRoi) && !evaluatedAnyValid) {
             rawQuads = detectCandidatesInRect(
                 fullRgb = rgb,
                 searchRect = fullVisibleRect,
@@ -357,6 +425,7 @@ class CubeFaceAnalyzer(
             faceCandidates = warpOpenCvCandidates(rgb, rawQuads, visibleBounds)
             evaluatedAnyValid = hasVerifiedCandidate(faceCandidates)
             usedRoi = false
+            usedOnnxRoi = false
         }
 
         // Secondary sticker-cluster backup when OpenCV edge contours miss a low-contrast
@@ -419,8 +488,17 @@ class CubeFaceAnalyzer(
                 }
             )
         }
-        // Seed continuous optical flow tracker whenever a Gate 1+2 verified face locks cleanly
-        if (fb.quadDetected && fb.trackedQuadAnalysisPx != null && fb.trackedQuadAnalysisPx.size == 4) {
+        // Seed continuous optical flow tracker whenever a Gate 1+2 verified face locks cleanly.
+        // Immediately reset tracker/flow/ONNX caches after capturing a new face so the next face
+        // never inherits a stale ROI or optical-flow prevGray from the previously captured side.
+        if (fb.newlyCapturedFaces.isNotEmpty()) {
+            tracker.reset()
+            opticalFlowTracker.reset()
+            lastOnnxBox = null
+            lastOnnxRunMs = 0L
+            lastNeuralQuads = emptyList()
+            lastNeuralRunMs = 0L
+        } else if (fb.quadDetected && fb.trackedQuadAnalysisPx != null && fb.trackedQuadAnalysisPx.size == 4) {
             if (!usedRoi || flowResult == null) {
                 opticalFlowTracker.seed(rgb, fb.trackedQuadAnalysisPx)
             }
@@ -485,12 +563,31 @@ class CubeFaceAnalyzer(
 
         val roi = Mat(fullRgb, Rect(rx, ry, rw, rh))
         val localQuads = try {
-            detectCandidateFaceQuads(
-                roiRgb = roi,
-                fullFrameArea = fullRgb.cols().toDouble() * fullRgb.rows().toDouble(),
-                maxCandidates = maxCandidates + 4,
-                enableMultiScaleHalfPass = enableMultiScaleHalfPass
-            )
+            // Upscale genuinely small ROIs (distant cubes) by 2x so 3x3 sticker contours remain crisp
+            val shouldUpscale = rw < 130 || rh < 130
+            if (shouldUpscale) {
+                val up = Mat()
+                try {
+                    Imgproc.resize(roi, up, Size(rw * 2.0, rh * 2.0), 0.0, 0.0, Imgproc.INTER_CUBIC)
+                    detectCandidateFaceQuads(
+                        roiRgb = up,
+                        fullFrameArea = fullRgb.cols().toDouble() * fullRgb.rows().toDouble() * 4.0,
+                        maxCandidates = maxCandidates + 4,
+                        enableMultiScaleHalfPass = false
+                    ).map { c ->
+                        c.copy(corners = c.corners.map { Pt2D(it.x * 0.5, it.y * 0.5) })
+                    }
+                } finally {
+                    up.release()
+                }
+            } else {
+                detectCandidateFaceQuads(
+                    roiRgb = roi,
+                    fullFrameArea = fullRgb.cols().toDouble() * fullRgb.rows().toDouble(),
+                    maxCandidates = maxCandidates + 4,
+                    enableMultiScaleHalfPass = enableMultiScaleHalfPass
+                )
+            }
         } finally {
             roi.release()
         }
@@ -578,8 +675,10 @@ class CubeFaceAnalyzer(
     companion object {
         private const val TAG = "CubeGuideScan"
         private const val ONNX_REDETECT_COOLDOWN_MS = 220L
+        private const val ONNX_DISTANT_TILE_COOLDOWN_MS = 550L
         private const val ONNX_BOX_CACHE_TTL_MS = 350L
         private const val ONNX_ROI_MARGIN = 1.45
+        private const val ONNX_TIGHT_ROI_MARGIN = 1.18
 
         /**
          * Full-frame multi-cue, multi-scale OpenCV quadrilateral + sticker-cluster candidate finder.
@@ -615,7 +714,7 @@ class CubeFaceAnalyzer(
             }
 
             if (candidates.isEmpty()) return emptyList()
-            return deduplicateQuads(candidates.sortedByDescending { it.priorScore }, maxCandidates)
+            return deduplicateQuads(candidates.sortedByDescending { it.priorScore }, max(maxCandidates, 10))
         }
 
         private fun extractAtScale(
@@ -636,6 +735,7 @@ class CubeFaceAnalyzer(
             val hierarchy = Mat()
             val contours = ArrayList<MatOfPoint>()
             val stickerContours = ArrayList<MatOfPoint>()
+            val stickerQuads = ArrayList<StickerQuadObservation>()
 
             try {
                 // Pathway A: Luminance Canny + Adaptive Threshold (stickered black borders under shadows)
@@ -702,13 +802,33 @@ class CubeFaceAnalyzer(
                     Imgproc.approxPolyDP(c2f, approx, 0.032 * peri, true)
                     var pts = approx.toArray()
 
-                    // Convex-hull fallback for slightly rounded speedcube corners (5-6 vertices -> 4 corners)
+                    // Convex-hull fallback + multi-face 5-6 vertex hexagonal subdivision (2-face & 3-face tilted cubes)
                     if (pts.size in 5..8 && area >= minFaceArea) {
+                        if (pts.size in 5..6) {
+                            val scaledPoly = pts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) }
+                            out.addAll(CoplanarFaceLatticeExtractor.subdivideMultiFaceHexagon(scaledPoly, fullFrameArea))
+                        }
                         val hullIdx = MatOfInt()
                         Imgproc.convexHull(contour, hullIdx)
                         val cArr = contour.toArray()
-                        val hullPts = hullIdx.toArray().map { Pt2D(cArr[it].x, cArr[it].y) }
+                        val hullPoints = hullIdx.toArray().map { cArr[it] }
                         hullIdx.release()
+                        val hullPts = hullPoints.map { Pt2D(it.x, it.y) }
+                        if (hullPoints.size >= 5) {
+                            val hull2f = MatOfPoint2f(*hullPoints.toTypedArray())
+                            val hullPeri = Imgproc.arcLength(hull2f, true)
+                            val hullApprox = MatOfPoint2f()
+                            for (eps in doubleArrayOf(0.024, 0.038)) {
+                                Imgproc.approxPolyDP(hull2f, hullApprox, eps * hullPeri, true)
+                                val hArr = hullApprox.toArray()
+                                if (hArr.size in 5..6) {
+                                    val scaledHull = hArr.map { Pt2D(it.x * scaleBack, it.y * scaleBack) }
+                                    out.addAll(CoplanarFaceLatticeExtractor.subdivideMultiFaceHexagon(scaledHull, fullFrameArea))
+                                }
+                            }
+                            hull2f.release()
+                            hullApprox.release()
+                        }
                         val simplified = FullFrameCubeLocator.simplifyConvexHullToQuad(hullPts)
                         if (simplified != null) {
                             pts = Array(4) { i -> Point(simplified[i].x, simplified[i].y) }
@@ -717,29 +837,149 @@ class CubeFaceAnalyzer(
                     c2f.release()
                     approx.release()
 
+                    // Capture rounded speedcube stickers & 1x2/1x3 merged stickerless runs
+                    // Prefer convex-hull 4-corner simplification (preserves 3-face skewed parallelogram edges!)
+                    // before falling back to axis-aligned minAreaRect.
+                    val maxRunArea = maxStickerArea * 2.8
+                    if (pts.size != 4 && area in minStickerArea..maxRunArea && scaleBack <= 1.5) {
+                        val hullQuad = if (pts.size in 5..8) {
+                            FullFrameCubeLocator.simplifyConvexHullToQuad(pts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) })
+                        } else {
+                            null
+                        }
+                        val scaledBox = hullQuad ?: run {
+                            val rc2f = MatOfPoint2f(*contour.toArray())
+                            val rRect = Imgproc.minAreaRect(rc2f)
+                            rc2f.release()
+                            val boxPts = Array(4) { Point() }
+                            rRect.points(boxPts)
+                            boxPts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) }
+                        }
+                        val rgbPack = sampleQuadCenterRgb(imgRgb, scaledBox, scaleBack)
+                        if (rgbPack != 0 && isCubeLikeRgb(rgbPack)) {
+                            val splitObs = CoplanarFaceLatticeExtractor.splitMergedRunQuad(scaledBox, centerRgb = rgbPack)
+                            for (obs in splitObs) {
+                                if (obs.avgSide >= 8.0) {
+                                    val sAspect = obs.uLen / obs.vLen.coerceAtLeast(1.0)
+                                    if (sAspect in 0.45..2.25) {
+                                        stickerQuads.add(obs)
+                                        if (splitObs.size == 1 && area <= maxStickerArea) {
+                                            stickerContours.add(contour)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+
                     if (pts.size != 4) continue
                     val ptList = pts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) }
                     val ordered = ProjectiveTransform.orderQuadClockwise(ptList)
                     if (!ProjectiveTransform.isStrictlyConvexQuad(ordered)) continue
 
-                    // Collect small square sticker contours for Pathway C cluster grouping
-                    if (area in minStickerArea..maxStickerArea && scaleBack <= 1.5) {
-                        val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
-                        val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
-                        val sAspect = topW / leftH.coerceAtLeast(1.0)
-                        if (sAspect in 0.55..1.85 && topW >= 12.0 && leftH >= 12.0) {
-                            stickerContours.add(contour)
+                    // Collect single stickers + 1x2/1x3 merged stickerless runs for Coplanar Multi-Face Lattice
+                    if (area in minStickerArea..maxRunArea && scaleBack <= 1.5) {
+                        val rgbPack = sampleQuadCenterRgb(imgRgb, ordered, scaleBack)
+                        if (rgbPack != 0 && isCubeLikeRgb(rgbPack)) {
+                            val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+                            val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+                            val sAspect = topW / leftH.coerceAtLeast(1.0)
+                            if (sAspect in 0.28..3.55 && min(topW, leftH) >= 8.0) {
+                                val splitObs = CoplanarFaceLatticeExtractor.splitMergedRunQuad(ordered, centerRgb = rgbPack)
+                                for (obs in splitObs) {
+                                    if (obs.avgSide >= 8.0) stickerQuads.add(obs)
+                                }
+                                if (splitObs.size == 1 && area <= maxStickerArea && sAspect in 0.45..2.25) {
+                                    stickerContours.add(contour)
+                                }
+                            }
                         }
                     }
 
                     if (area < minFaceArea) continue
                     val score = scorePerspectiveQuad(ordered, fullFrameArea) ?: continue
-                    out.add(RawQuadCandidate(ordered, priorScore = score, source = "opencv-contour"))
+                    val adjusted = adjustFacePriorByContent(imgRgb, ordered, scaleBack, score)
+                    out.add(RawQuadCandidate(ordered, priorScore = adjusted, source = "opencv-contour"))
                 }
 
-                // Pathway C: Group 5..12 small square sticker contours into their 3x3 face quad!
+                // Pathway C: Coplanar Multi-Face 3x3 Sticker Lattice (separates 2-face & 3-face tilted cubes!)
+                if (stickerQuads.size >= 4 && scaleBack <= 1.5) {
+                    val latticeFaces = CoplanarFaceLatticeExtractor.extractFaces(
+                        rawStickers = stickerQuads,
+                        frameWidth = (imgRgb.cols() * scaleBack).roundToInt(),
+                        frameHeight = (imgRgb.rows() * scaleBack).roundToInt(),
+                        maxFaces = 6
+                    )
+                    out.addAll(latticeFaces)
+                }
                 if (stickerContours.size in 5..120 && scaleBack <= 1.5) {
                     extractOpenCvStickerClusterQuads(stickerContours, fullFrameArea, out)
+                }
+
+                // Pathway D: Fast CLAHE contrast enhancement pass for dim low-light / shadowed faces
+                if (out.none { it.source == "coplanar-lattice" } && scaleBack <= 1.5) {
+                    val claheGray = Mat()
+                    val claheBlur = Mat()
+                    val claheEdge = Mat()
+                    val claheClosed = Mat()
+                    val claheContours = ArrayList<MatOfPoint>()
+                    val claheHier = Mat()
+                    val claheStickers = ArrayList<StickerQuadObservation>()
+                    try {
+                        val clahe = Imgproc.createCLAHE(2.4, Size(8.0, 8.0))
+                        clahe.apply(gray, claheGray)
+                        Imgproc.GaussianBlur(claheGray, claheBlur, Size(5.0, 5.0), 0.0)
+                        Imgproc.Canny(claheBlur, claheEdge, 22.0, 74.0)
+                        val cKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+                        Imgproc.morphologyEx(claheEdge, claheClosed, Imgproc.MORPH_CLOSE, cKernel)
+                        cKernel.release()
+                        Imgproc.findContours(claheClosed, claheContours, claheHier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+                        val maxRunArea = maxStickerArea * 2.8
+                        for (cc in claheContours) {
+                            val area = Imgproc.contourArea(cc)
+                            if (area < minStickerArea || area > maxFaceArea) continue
+                            val c2f = MatOfPoint2f(*cc.toArray())
+                            val approx = MatOfPoint2f()
+                            Imgproc.approxPolyDP(c2f, approx, 0.032 * Imgproc.arcLength(c2f, true), true)
+                            val pts = approx.toArray()
+                            c2f.release()
+                            approx.release()
+                            if (pts.size != 4) continue
+                            val ordered = ProjectiveTransform.orderQuadClockwise(pts.map { Pt2D(it.x * scaleBack, it.y * scaleBack) })
+                            if (!ProjectiveTransform.isStrictlyConvexQuad(ordered)) continue
+                            if (area in minStickerArea..maxRunArea) {
+                                val rgbPack = sampleQuadCenterRgb(imgRgb, ordered, scaleBack)
+                                if (rgbPack != 0 && isCubeLikeRgb(rgbPack)) {
+                                    val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
+                                    val leftH = hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y)
+                                    val sAspect = topW / leftH.coerceAtLeast(1.0)
+                                    if (sAspect in 0.28..3.55 && min(topW, leftH) >= 8.0) {
+                                        for (obs in CoplanarFaceLatticeExtractor.splitMergedRunQuad(ordered, centerRgb = rgbPack)) {
+                                            if (obs.avgSide >= 8.0) claheStickers.add(obs)
+                                        }
+                                    }
+                                }
+                            }
+                            if (area < minFaceArea) continue
+                            val sc = scorePerspectiveQuad(ordered, fullFrameArea) ?: continue
+                            val adjusted = adjustFacePriorByContent(imgRgb, ordered, scaleBack, sc * 0.92)
+                            out.add(RawQuadCandidate(ordered, priorScore = adjusted, source = "opencv-clahe"))
+                        }
+                        if (claheStickers.size >= 5) {
+                            out.addAll(
+                                CoplanarFaceLatticeExtractor.extractFaces(
+                                    rawStickers = claheStickers,
+                                    frameWidth = (imgRgb.cols() * scaleBack).roundToInt(),
+                                    frameHeight = (imgRgb.rows() * scaleBack).roundToInt(),
+                                    maxFaces = 4
+                                )
+                            )
+                        }
+                    } finally {
+                        claheContours.forEach { it.release() }
+                        claheGray.release(); claheBlur.release(); claheEdge.release(); claheClosed.release(); claheHier.release()
+                    }
                 }
             } finally {
                 contours.forEach { it.release() }
@@ -817,6 +1057,86 @@ class CubeFaceAnalyzer(
             }
         }
 
+        /**
+         * Fast 9-sample internal content prior for raw candidate quads:
+         * boosts quads containing chromatic cube stickers (+0.35) and demotes uniform neutral
+         * gray background tiles (e.g., tiled floors, blank wall panels) so they never evict
+         * an actual Rubik's Cube from top-K deduplication before Gate 1-4 verification.
+         */
+        private fun adjustFacePriorByContent(
+            imgRgb: Mat,
+            ordered: List<Pt2D>,
+            scaleBack: Double,
+            baseScore: Double
+        ): Double {
+            if (ordered.size < 4) return baseScore
+            val cols = imgRgb.cols()
+            val rows = imgRgb.rows()
+            val px = ByteArray(3)
+            var chromaticCells = 0
+            var minLuma = 255
+            var maxLuma = 0
+            var sampled = 0
+            for (r in 0 until 3) {
+                val v = (r + 0.5) / 3.0
+                for (c in 0 until 3) {
+                    val u = (c + 0.5) / 3.0
+                    val xTop = ordered[0].x + (ordered[1].x - ordered[0].x) * u
+                    val yTop = ordered[0].y + (ordered[1].y - ordered[0].y) * u
+                    val xBot = ordered[3].x + (ordered[2].x - ordered[3].x) * u
+                    val yBot = ordered[3].y + (ordered[2].y - ordered[3].y) * u
+                    val sx = ((xTop + (xBot - xTop) * v) / scaleBack).roundToInt()
+                    val sy = ((yTop + (yBot - yTop) * v) / scaleBack).roundToInt()
+                    if (sx !in 0 until cols || sy !in 0 until rows) continue
+                    imgRgb.get(sy, sx, px)
+                    val rr = px[0].toInt() and 0xFF
+                    val gg = px[1].toInt() and 0xFF
+                    val bb = px[2].toInt() and 0xFF
+                    val maxC = max(rr, max(gg, bb))
+                    val minC = min(rr, min(gg, bb))
+                    if (maxC - minC >= 24) chromaticCells++
+                    val luma = (rr * 3 + gg * 6 + bb) / 10
+                    if (luma < minLuma) minLuma = luma
+                    if (luma > maxLuma) maxLuma = luma
+                    sampled++
+                }
+            }
+            if (sampled < 5) return baseScore.coerceAtMost(0.94)
+            val lumaSpread = maxLuma - minLuma
+            return when {
+                chromaticCells >= 2 -> baseScore.coerceAtMost(0.94)
+                chromaticCells == 0 && lumaSpread < 16 -> baseScore * 0.12
+                chromaticCells == 0 && lumaSpread < 28 -> baseScore * 0.35
+                else -> (baseScore * 0.85).coerceAtMost(0.90)
+            }
+        }
+
+        private fun sampleQuadCenterRgb(imgRgb: Mat, quad: List<Pt2D>, scaleBack: Double): Int {
+            if (quad.size < 4) return 0
+            val cx = ((quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25 / scaleBack).roundToInt()
+            val cy = ((quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25 / scaleBack).roundToInt()
+            if (cx !in 1 until (imgRgb.cols() - 1) || cy !in 1 until (imgRgb.rows() - 1)) return 0
+            val px = ByteArray(3)
+            imgRgb.get(cy, cx, px)
+            val r = px[0].toInt() and 0xFF
+            val g = px[1].toInt() and 0xFF
+            val b = px[2].toInt() and 0xFF
+            return (0x01 shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        private fun isCubeLikeRgb(rgbPack: Int): Boolean {
+            val r = (rgbPack shr 16) and 0xFF
+            val g = (rgbPack shr 8) and 0xFF
+            val b = rgbPack and 0xFF
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            val chroma = maxC - minC
+            // Keep chromatic cube stickers (even in dim light) and dim-to-bright white stickers;
+            // dark plastic/keys (< 105) are excluded here, while repeating floor/wall grids are
+            // removed by CoplanarFaceLatticeExtractor's monochrome-bucket filter.
+            return chroma >= 24 || minC >= 105
+        }
+
         private fun scorePerspectiveQuad(ordered: List<Pt2D>, fullFrameArea: Double): Double? {
             val topW = hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y)
             val botW = hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y)
@@ -824,14 +1144,14 @@ class CubeFaceAnalyzer(
             val rightH = hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y)
 
             val minEdge = min(min(topW, botW), min(leftH, rightH))
-            if (minEdge < 36.0) return null
+            if (minEdge < 32.0) return null
 
             val avgW = 0.5 * (topW + botW)
             val avgH = 0.5 * (leftH + rightH)
             val aspect = avgW / avgH.coerceAtLeast(1.0)
             val symW = min(topW, botW) / max(topW, botW).coerceAtLeast(1.0)
             val symH = min(leftH, rightH) / max(leftH, rightH).coerceAtLeast(1.0)
-            if (aspect !in 0.48..2.08 || symW < 0.50 || symH < 0.50) return null
+            if (aspect !in 0.46..2.18 || symW < 0.48 || symH < 0.48) return null
 
             var area = 0.0
             for (i in 0 until 4) {
@@ -839,7 +1159,7 @@ class CubeFaceAnalyzer(
                 area += (a.x * b.y - b.x * a.y)
             }
             val areaFrac = abs(area) * 0.5 / fullFrameArea.coerceAtLeast(1.0)
-            if (areaFrac < 0.012 || areaFrac > 0.86) return null
+            if (areaFrac < 0.0075 || areaFrac > 0.86) return null
 
             val regularity = (1.0 - abs(1.0 - aspect).coerceAtMost(0.8)) * symW * symH
             val sizePreference = if (areaFrac in 0.03..0.48) 1.0 else 0.75
@@ -851,7 +1171,20 @@ class CubeFaceAnalyzer(
             for (cand in sorted) {
                 if (kept.size >= maxCount) break
                 val dup = kept.any { ex ->
-                    ProjectiveTransform.quadBoundsOverlapRatio(ex.corners, cand.corners) > 0.72
+                    if (ex.source == cand.source) {
+                        ProjectiveTransform.quadBoundsOverlapRatio(ex.corners, cand.corners) > 0.76
+                    } else {
+                        // Never let a 2-face-merged silhouette from another source suppress an exact
+                        // coplanar-lattice or hexagon-split face unless all 4 corners are nearly identical!
+                        val side = ProjectiveTransform.averageSideLength(ex.corners).coerceAtLeast(1.0)
+                        val aligned = ProjectiveTransform.orderQuadClockwise(cand.corners, ex.corners)
+                        var maxD = 0.0
+                        for (i in 0 until 4) {
+                            val d = hypot(aligned[i].x - ex.corners[i].x, aligned[i].y - ex.corners[i].y)
+                            if (d > maxD) maxD = d
+                        }
+                        maxD <= side * 0.055
+                    }
                 }
                 if (!dup) kept.add(cand)
             }

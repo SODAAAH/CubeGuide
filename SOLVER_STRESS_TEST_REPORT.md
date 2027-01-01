@@ -21,7 +21,7 @@ This report documents **Phase 5**: exhaustive verification of CubeGuide's actual
 | **`FastPractical` Solve Latency (host i7-7700, 1 thread)** | Avg **`9.701 ms`**, Median **`4.448 ms`**, P95 **`22.197 ms`**, P99 **`130.949 ms`**, Max **`864.085 ms`** |
 | **Solution Length Distribution (HTM)** | Min **`0`**, Avg **`12.856`**, P95 **`20`**, Max **`21`** (all ≤ 21 HTM!) |
 | **`FewestMoves` Mode Sample (`N=30` deep scrambles, 400 ms, 2 threads)** | Improved **`19 / 30` (`63.3%`)**; avg length **`19.27 → 18.37 HTM`** (`-0.90 HTM`) |
-| **Android 16 Emulator JNI Verification (`NativeSolverInstrumentedTest`)** | **15 / 15** random 20-move scrambles + FewestMoves + Replay **PASSED** |
+| **Android 16 Emulator JNI Verification (`NativeSolverInstrumentedTest` + `CategorizedAndroidAcceptanceTest`)** | **6 / 6** JNI tests + **34 / 34** exact-solved acceptance cubes + **5 / 5** `e2e_500` solves (**`1.13 ms` avg**, **`1.21 ms` P95**) **PASSED** |
 
 > **Hardware Caveat:** The `1,200`-state latency numbers above were measured on the development host (Intel Core i7-7700, Windows x86_64 release build) and must not be equated directly to POCO X6 5G (Snapdragon 7s Gen 2 ARM64). On Android 16 emulator JNI, clean 20-move solve latency was `10 ms` (verified in `SimulationAndroidE2ETest`).
 

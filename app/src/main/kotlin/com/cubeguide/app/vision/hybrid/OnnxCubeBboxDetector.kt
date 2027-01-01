@@ -55,6 +55,12 @@ data class CubeBboxDetectorConfig(
     val smallCubeRatio: Double = 0.14,
     val zoomFactor: Double = 4.0,
     val roiExpandMargin: Double = 1.45,
+    // Distant small-cube recovery (runs zoom on sub-threshold pass-1 candidates and tiled crops
+    // strictly when idle / explicitly requested, keeping normal-distance latency at 0 ms overhead).
+    val lowScoreZoomMin: Float = 0.20f,
+    val lowScoreZoomAccept: Float = 0.58f,
+    val tileScoreThreshold: Float = 0.80f,
+    val tileSizeRatio: Double = 0.72,
     val numThreads: Int = 2,
     val modelAssetPath: String = "models/cube-detector.fp32.onnx"
 )
@@ -70,6 +76,8 @@ interface CubeBboxDetector {
     val status: CubeBboxDetectorStatus
     fun ensureLoaded(): Boolean
     fun detect(frame: PatchRgb, useZoom: Boolean = true): CubeBboxDetection?
+    fun detect(frame: PatchRgb, useZoom: Boolean, enableDistantRecovery: Boolean): CubeBboxDetection? =
+        detect(frame, useZoom)
     fun release()
 }
 
@@ -289,6 +297,43 @@ object CubeVisionPreprocess {
         )
     }
 
+    /**
+     * Generates overlapping square search tiles covering the full frame (center tile first)
+     * for recovering distant small cubes (< 25 px in 320x320 input) when pass-1 misses.
+     */
+    fun generateDistantSearchTiles(
+        frameW: Int,
+        frameH: Int,
+        sizeRatio: Double = 0.72
+    ): List<LetterboxRegion> {
+        if (frameW <= 0 || frameH <= 0) return emptyList()
+        val s = (min(frameW, frameH).toDouble() * sizeRatio.coerceIn(0.45, 0.95))
+            .coerceAtLeast(1.0)
+        val cx = (frameW - s) * 0.5
+        val cy = (frameH - s) * 0.5
+        val tiles = ArrayList<LetterboxRegion>(7)
+        // Center tile first for fastest typical distant-cube recovery
+        tiles.add(LetterboxRegion(x = cx, y = cy, w = s, h = s))
+        if (frameH >= frameW) {
+            val xs = doubleArrayOf(0.0, max(0.0, frameW - s))
+            val ys = doubleArrayOf(0.0, max(0.0, (frameH - s) * 0.5), max(0.0, frameH - s))
+            for (y in ys) {
+                for (x in xs) {
+                    tiles.add(LetterboxRegion(x = x, y = y, w = s, h = s))
+                }
+            }
+        } else {
+            val xs = doubleArrayOf(0.0, max(0.0, (frameW - s) * 0.5), max(0.0, frameW - s))
+            val ys = doubleArrayOf(0.0, max(0.0, frameH - s))
+            for (y in ys) {
+                for (x in xs) {
+                    tiles.add(LetterboxRegion(x = x, y = y, w = s, h = s))
+                }
+            }
+        }
+        return tiles
+    }
+
     fun expandToPixelRoi(box: CubeBboxDetection, bounds: PixelRect, margin: Double = 1.25): PixelRect {
         val halfW = box.width * margin * 0.5
         val halfH = box.height * margin * 0.5
@@ -385,20 +430,75 @@ class OnnxCubeBboxDetector(
         }
     }
 
-    override fun detect(frame: PatchRgb, useZoom: Boolean): CubeBboxDetection? {
+    override fun detect(frame: PatchRgb, useZoom: Boolean): CubeBboxDetection? =
+        detect(frame, useZoom = useZoom, enableDistantRecovery = false)
+
+    override fun detect(
+        frame: PatchRgb,
+        useZoom: Boolean,
+        enableDistantRecovery: Boolean
+    ): CubeBboxDetection? {
         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
         synchronized(lock) {
             if (bridge == null && !loadAttempted) {
                 ensureLoaded()
             }
             val active = bridge ?: return null
-            val first = runSinglePass(active, frame, region = null)
-            if (!useZoom || first == null) return first
-            if (!CubeVisionPreprocess.shouldZoom(first, frame.width, frame.height, config.smallCubeRatio)) {
-                return first
+            val firstRaw = runSinglePassRaw(active, frame, region = null, minScore = 0.0f)
+            val first = if (firstRaw != null && firstRaw.score >= config.scoreThreshold) firstRaw else null
+            if (first != null) {
+                if (!useZoom || !CubeVisionPreprocess.shouldZoom(first, frame.width, frame.height, config.smallCubeRatio)) {
+                    return first
+                }
+                val zRegion = CubeVisionPreprocess.zoomRegion(first, config.zoomFactor)
+                return runSinglePass(active, frame, region = zRegion) ?: first
             }
-            val zRegion = CubeVisionPreprocess.zoomRegion(first, config.zoomFactor)
-            return runSinglePass(active, frame, region = zRegion) ?: first
+
+            if (!enableDistantRecovery) return null
+
+            // Pass 2a: Zoom into a sub-threshold pass-1 cue (recovers distant cubes at ~0.52-0.72 m!)
+            if (firstRaw != null && firstRaw.score >= config.lowScoreZoomMin) {
+                val side = max(max(firstRaw.width, firstRaw.height) * config.zoomFactor, 140.0)
+                val zRegion = LetterboxRegion(
+                    x = firstRaw.centerX - side * 0.5,
+                    y = firstRaw.centerY - side * 0.5,
+                    w = side,
+                    h = side
+                )
+                val zoomed = runSinglePassRaw(active, frame, region = zRegion, minScore = config.lowScoreZoomAccept)
+                if (zoomed != null) return zoomed
+            }
+
+            // Pass 2b: Overlapping square-tile scan (center first) strictly during idle search
+            val tiles = CubeVisionPreprocess.generateDistantSearchTiles(
+                frameW = frame.width,
+                frameH = frame.height,
+                sizeRatio = config.tileSizeRatio
+            )
+            var bestTile: CubeBboxDetection? = null
+            for (tile in tiles) {
+                val cand = runSinglePassRaw(active, frame, region = tile, minScore = config.tileScoreThreshold)
+                    ?: continue
+                if (bestTile == null || cand.score > bestTile.score) {
+                    bestTile = cand
+                }
+                // Early exit on very confident tile lock to minimize latency
+                if (cand.score >= 0.88f) break
+            }
+            if (bestTile != null && useZoom) {
+                val maxSide = max(bestTile.width, bestTile.height)
+                if (maxSide < min(frame.width, frame.height) * 0.22) {
+                    val side = max(maxSide * 2.6, 120.0)
+                    val zReg = LetterboxRegion(
+                        x = bestTile.centerX - side * 0.5,
+                        y = bestTile.centerY - side * 0.5,
+                        w = side,
+                        h = side
+                    )
+                    return runSinglePassRaw(active, frame, region = zReg, minScore = config.scoreThreshold) ?: bestTile
+                }
+            }
+            return bestTile
         }
     }
 
@@ -406,13 +506,20 @@ class OnnxCubeBboxDetector(
         active: OrtApi24Bridge,
         frame: PatchRgb,
         region: LetterboxRegion?
+    ): CubeBboxDetection? = runSinglePassRaw(active, frame, region, config.scoreThreshold)
+
+    private fun runSinglePassRaw(
+        active: OrtApi24Bridge,
+        frame: PatchRgb,
+        region: LetterboxRegion?,
+        minScore: Float
     ): CubeBboxDetection? {
         return try {
             val size = config.inputSize
             val lb = CubeVisionPreprocess.letterboxNchwFast(frame, size, config.padValue, region, inputScratch, lutX, lutY)
             val raw = active.run(inputScratch, size) ?: return null
             val scoreVal = raw.score
-            if (!scoreVal.isFinite() || scoreVal < config.scoreThreshold) return null
+            if (!scoreVal.isFinite() || scoreVal < minScore) return null
             CubeVisionPreprocess.unletterboxBox(raw.box, lb, scoreVal)
         } catch (t: Throwable) {
             Log.w(TAG, "ONNX cube-detector inference error: ${t.message}")

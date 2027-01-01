@@ -79,10 +79,12 @@ fun VerificationScreen(
     val isValid = state.validationResult is ValidationResult.Valid
     val selectedFace = state.selectedStickerIndex?.let { Face.fromIndex(it / 9) } ?: Face.F
 
+    val cs = MaterialTheme.colorScheme
+    val ext = com.cubeguide.app.ui.theme.CubeGuideTheme.extendedColors
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CubeGuideColors.BgBase)
+            .background(cs.background)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 10.dp)
@@ -109,10 +111,15 @@ fun VerificationScreen(
             }
 
             // Tapping invalid pill automatically orbits 3D model to lowest-confidence suspect tile
+            val pillBg = when {
+                !isValid -> cs.errorContainer
+                state.lowConfidenceIndices.isNotEmpty() -> ext.warningContainer
+                else -> ext.successContainer
+            }
             val pillColor = when {
-                !isValid -> CubeGuideColors.ErrorRed
-                state.lowConfidenceIndices.isNotEmpty() -> CubeGuideColors.WarningAmber
-                else -> CubeGuideColors.SuccessGreen
+                !isValid -> cs.onErrorContainer
+                state.lowConfidenceIndices.isNotEmpty() -> ext.onWarningContainer
+                else -> ext.onSuccessContainer
             }
             val pillText = when (val vr = state.validationResult) {
                 is ValidationResult.Valid -> if (state.lowConfidenceIndices.isNotEmpty()) {
@@ -123,13 +130,12 @@ fun VerificationScreen(
                 is ValidationResult.Invalid -> vr.headline
             }
             Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = pillColor.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, pillColor),
+                shape = MaterialTheme.shapes.extraSmall,
+                color = pillBg,
                 modifier = Modifier.clickable(onClick = onFocusSuspect)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -141,7 +147,7 @@ fun VerificationScreen(
                     )
                     Text(
                         text = pillText,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = pillColor
                     )
                 }
@@ -154,9 +160,8 @@ fun VerificationScreen(
                 var showTechnical by remember(vr.code, vr.technicalDetails) { mutableStateOf(false) }
                 Spacer(Modifier.height(8.dp))
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = CubeGuideColors.Surface1,
-                    border = BorderStroke(1.dp, CubeGuideColors.ErrorRed.copy(alpha = 0.7f)),
+                    shape = MaterialTheme.shapes.medium,
+                    color = cs.errorContainer,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable(onClick = onFocusSuspect)
@@ -165,7 +170,7 @@ fun VerificationScreen(
                         Text(
                             text = vr.explanation,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = CubeGuideColors.TextPrimary
+                            color = cs.onErrorContainer
                         )
                         if (vr.technicalDetails.isNotBlank()) {
                             Spacer(Modifier.height(6.dp))
@@ -176,13 +181,13 @@ fun VerificationScreen(
                                 Text(
                                     text = if (showTechnical) "Hide technical details" else "Technical details",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = CubeGuideColors.TextMuted
+                                    color = cs.onErrorContainer.copy(alpha = 0.85f)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Icon(
                                     imageVector = if (showTechnical) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                                     contentDescription = null,
-                                    tint = CubeGuideColors.TextMuted,
+                                    tint = cs.onErrorContainer.copy(alpha = 0.85f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -191,7 +196,7 @@ fun VerificationScreen(
                                 Text(
                                     text = vr.technicalDetails,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = CubeGuideColors.TextSecondary
+                                    color = cs.onErrorContainer.copy(alpha = 0.9f)
                                 )
                             }
                         }
@@ -227,9 +232,9 @@ fun VerificationScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(CubeGuideColors.Surface1)
-                .border(1.dp, CubeGuideColors.BorderSubtle, RoundedCornerShape(20.dp))
+                .clip(MaterialTheme.shapes.large)
+                .background(cs.surfaceContainerLowest)
+                .border(1.dp, cs.outlineVariant.copy(alpha = 0.5f), MaterialTheme.shapes.large)
         ) {
             if (state.show2DNet) {
                 CubeFlatNet2D(
@@ -249,7 +254,7 @@ fun VerificationScreen(
                     selectedStickerIndex = state.selectedStickerIndex,
                     showColorblindGlyphs = showColorblindGlyphs,
                     focusStickerTrigger = state.focusStickerTrigger,
-                    backgroundColor = floatArrayOf(0.075f, 0.094f, 0.133f, 1.0f), // #131822
+                    backgroundColor = ext.stageBackgroundGl,
                     onStickerTapped = onSelectSticker,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -335,27 +340,39 @@ fun VerificationScreen(
         ) {
             CubeColor.ALL.forEach { color ->
                 val isSelectedBrush = state.selectedBrushColor == color
-                Box(
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color(color.argbHex))
-                        .border(
-                            width = if (isSelectedBrush) 3.dp else 1.dp,
-                            color = if (isSelectedBrush) CubeGuideColors.AccentCyan else CubeGuideColors.BorderSubtle,
-                            shape = CircleShape
-                        )
                         .clickable { onPaintSelected(color) }
-                        .semantics { contentDescription = "Paint ${color.displayName}" },
-                    contentAlignment = Alignment.Center
+                        .semantics { contentDescription = "Paint ${color.displayName}" }
                 ) {
-                    if (showColorblindGlyphs) {
-                        Text(
-                            text = color.colorblindGlyph,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (color.glyphDarkInk) CubeGuideColors.BgBase else Color.White
-                        )
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(color.argbHex))
+                            .border(
+                                width = if (isSelectedBrush) 3.dp else 1.dp,
+                                color = if (isSelectedBrush) cs.primary else cs.outlineVariant,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (showColorblindGlyphs) {
+                            Text(
+                                text = color.colorblindGlyph,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (color.glyphDarkInk) cs.surfaceContainerLowest else Color.White
+                            )
+                        }
                     }
+                    Text(
+                        text = color.displayName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSelectedBrush) cs.primary else cs.onSurfaceVariant,
+                        maxLines = 1
+                    )
                 }
             }
         }
@@ -370,36 +387,36 @@ fun VerificationScreen(
         ) {
             OutlinedButton(
                 onClick = { onRescanFace(selectedFace) },
-                shape = RoundedCornerShape(24.dp),
-                border = BorderStroke(1.dp, CubeGuideColors.BorderInteractive),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, cs.outlineVariant),
                 modifier = Modifier.height(52.dp)
             ) {
                 Icon(
                     imageVector = Icons.Outlined.CameraAlt,
                     contentDescription = null,
-                    tint = CubeGuideColors.TextPrimary,
+                    tint = cs.onSurface,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = "Rescan ${selectedFace.code}",
-                    color = CubeGuideColors.TextPrimary
+                    color = cs.onSurface
                 )
             }
 
             Button(
                 onClick = onContinue,
                 enabled = isValid,
-                shape = RoundedCornerShape(28.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = CubeGuideColors.AccentCyan,
-                    contentColor = CubeGuideColors.AccentCyanInk,
-                    disabledContainerColor = CubeGuideColors.Surface2,
-                    disabledContentColor = CubeGuideColors.TextMuted
+                    containerColor = cs.primary,
+                    contentColor = cs.onPrimary,
+                    disabledContainerColor = cs.surfaceContainerHighest,
+                    disabledContentColor = cs.onSurfaceVariant
                 ),
                 modifier = Modifier
                     .weight(1f)
-                    .height(56.dp)
+                    .height(54.dp)
             ) {
                 Text(
                     text = if (isValid) "Continue" else "Fix Cube to Continue",
@@ -509,10 +526,26 @@ private fun FaceNetGrid(
                             .fillMaxSize()
                             .clip(RoundedCornerShape(4.dp))
                             .background(Color(color.argbHex))
-                            .border(if (isSel || isLow) 2.dp else 0.5.dp, borderCol, RoundedCornerShape(4.dp))
+                            .border(
+                                width = when {
+                                    isSel -> 2.5.dp
+                                    isLow -> 2.5.dp
+                                    else -> 0.75.dp
+                                },
+                                color = borderCol,
+                                shape = RoundedCornerShape(4.dp)
+                            )
                             .clickable { onSelect(idx) },
                         contentAlignment = Alignment.Center
                     ) {
+                        if (isLow && !isSel) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(2.dp)
+                                    .border(1.5.dp, CubeGuideColors.BgBase, RoundedCornerShape(3.dp))
+                            )
+                        }
                         if (showGlyphs) {
                             Text(
                                 text = color.colorblindGlyph,

@@ -1,38 +1,37 @@
 package com.cubeguide.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -42,19 +41,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.cubeguide.app.data.SolveHistoryRecord
 import com.cubeguide.app.data.UserPreferences
 import com.cubeguide.app.model.CubeState
 import com.cubeguide.app.render.InteractiveCube3D
-import com.cubeguide.app.ui.theme.CubeGuideColors
+import com.cubeguide.app.ui.ArSolvingUiState
+import com.cubeguide.app.ui.components.CubeGuideBrandMark
+import com.cubeguide.app.ui.theme.CubeGuideTheme
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun HomeScreen(
@@ -66,58 +69,45 @@ fun HomeScreen(
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenLearn: () -> Unit,
-    onDismissTip: () -> Unit
+    onDismissTip: () -> Unit,
+    activeSolve: ArSolvingUiState? = null,
+    onResumeSolve: () -> Unit = {},
+    onDiscardActiveSolve: () -> Unit = {}
 ) {
-    // Attractive deterministic display scramble on the Home centerpiece cube
+    val cs = MaterialTheme.colorScheme
+    val ext = CubeGuideTheme.extendedColors
+    val config = LocalConfiguration.current
+    val isCompact = config.screenHeightDp < 700 || config.screenWidthDp < 370
     val heroCube = remember {
         CubeState.SOLVED.applyMoves("R U2 F' D L2 B R' U' F2 D'")
     }
+    val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CubeGuideColors.BgBase)
+            .background(cs.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Top Utility Bar
+        // Compact Material 3 Header: Brand Mark + Help + Settings
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CubeGuideEmblem(modifier = Modifier.size(28.dp))
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = "CUBEGUIDE",
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        letterSpacing = 2.0.sp,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = CubeGuideColors.TextPrimary
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            CubeGuideBrandMark(compact = false)
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 IconButton(
                     onClick = onOpenLearn,
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.School,
+                        imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
                         contentDescription = "Cube guide & notation",
-                        tint = CubeGuideColors.TextSecondary
-                    )
-                }
-                IconButton(
-                    onClick = onOpenHistory,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.History,
-                        contentDescription = "Solve history",
-                        tint = CubeGuideColors.TextSecondary
+                        tint = cs.onSurfaceVariant
                     )
                 }
                 IconButton(
@@ -127,254 +117,369 @@ fun HomeScreen(
                     Icon(
                         imageVector = Icons.Outlined.Settings,
                         contentDescription = "Settings",
-                        tint = CubeGuideColors.TextSecondary
+                        tint = cs.onSurfaceVariant
                     )
                 }
             }
         }
 
-        // Dismissible first-time lighting guidance card
-        if (!preferences.lightingTipDismissed) {
-            Spacer(Modifier.height(10.dp))
+        // Hero Card: Properly Lit 3D Cube + Crisp Value Copy
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = cs.surfaceContainerLowest,
+            border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (isCompact) 188.dp else 238.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    InteractiveCube3D(
+                        cubeState = heroCube,
+                        modifier = Modifier.fillMaxSize(),
+                        showColorblindGlyphs = preferences.colorblindSymbols,
+                        ambientAutoSpin = true,
+                        interactive = true,
+                        targetViewportFill = 0.56f,
+                        backgroundColor = ext.stageBackgroundGl
+                    )
+                    Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = cs.surfaceContainer.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = "Drag to inspect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(cs.surfaceContainerLow)
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Your cube. Your next move.",
+                        style = if (isCompact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium,
+                        color = cs.onSurface
+                    )
+                    Text(
+                        text = "Scan, learn, and solve with confidence.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = cs.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Primary & Secondary Actions
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = onStartScanning,
+                shape = MaterialTheme.shapes.medium,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = cs.primary,
+                    contentColor = cs.onPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .semantics { contentDescription = "Start Scanning Rubik's Cube" }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CameraAlt,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "Scan my cube",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onOpenSimulator,
+                shape = MaterialTheme.shapes.small,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = cs.surfaceContainerHigh,
+                    contentColor = cs.onSurface
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .semantics { contentDescription = "Open 3D Cube Simulator" }
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ViewInAr,
+                    contentDescription = null,
+                    tint = cs.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Practice in 3D",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+
+        // Conditional Resume Card — shown ONLY when a genuine unfinished solve exists
+        if (activeSolve != null && activeSolve.hasUnfinishedSolve) {
+            val progress = if (activeSolve.totalSteps > 0) {
+                (activeSolve.currentStepIndex.toFloat() / activeSolve.totalSteps.toFloat()).coerceIn(0f, 1f)
+            } else 0f
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = CubeGuideColors.Surface1,
-                border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
+                shape = MaterialTheme.shapes.medium,
+                color = cs.primaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Continue your solve",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = cs.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Step ${activeSolve.currentStepIndex + 1} of ${activeSolve.totalSteps} • ${activeSolve.remainingSteps} left",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = cs.onPrimaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                        IconButton(
+                            onClick = onDiscardActiveSolve,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Discard unfinished solve",
+                                tint = cs.onPrimaryContainer.copy(alpha = 0.78f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = cs.primary,
+                        trackColor = cs.onPrimaryContainer.copy(alpha = 0.2f),
+                        drawStopIndicator = {},
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(MaterialTheme.shapes.extraSmall)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Button(
+                            onClick = onResumeSolve,
+                            shape = MaterialTheme.shapes.small,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = cs.primary,
+                                contentColor = cs.onPrimary
+                            ),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Resume", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dismissible first-time lighting guidance tip
+        if (!preferences.lightingTipDismissed) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = cs.surfaceContainer,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+                    modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "Scan all 6 faces under bright, even lighting — zero notation knowledge required.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = CubeGuideColors.TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = onDismissTip, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onDismissTip, modifier = Modifier.size(40.dp)) {
                         Icon(
                             imageVector = Icons.Outlined.Close,
                             contentDescription = "Dismiss tip",
-                            tint = CubeGuideColors.TextMuted,
-                            modifier = Modifier.size(18.dp)
+                            tint = cs.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
             }
         }
 
-        // Centerpiece Interactive 3D Cube Stage (~56-60% height)
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.Center
-        ) {
-            InteractiveCube3D(
-                cubeState = heroCube,
-                modifier = Modifier.fillMaxSize(),
-                showColorblindGlyphs = preferences.colorblindSymbols,
-                ambientAutoSpin = true,
-                interactive = true
-            )
-            Text(
-                text = "Drag to inspect",
-                style = MaterialTheme.typography.labelMedium,
-                color = CubeGuideColors.TextMuted,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 8.dp)
-            )
-        }
-
-        // Recent Solves Compact Strip (Thumb-Zone Above CTA)
-        if (recentSolves.isNotEmpty()) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(vertical = 8.dp),
-                modifier = Modifier.fillMaxWidth()
+        // Recent Activity Section (real records only — no fake stats or charts)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                items(recentSolves.take(4), key = { it.id }) { rec ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = CubeGuideColors.Surface1,
-                        border = BorderStroke(1.dp, CubeGuideColors.BorderSubtle),
-                        modifier = Modifier.clickable(onClick = onOpenHistory)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Text(
+                    text = "Recent activity",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = cs.onSurface
+                )
+                if (recentSolves.isNotEmpty()) {
+                    TextButton(onClick = onOpenHistory) {
+                        Text("View all", style = MaterialTheme.typography.labelMedium, color = cs.primary)
+                    }
+                }
+            }
+
+            if (recentSolves.isEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = cs.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "No completed solves yet. Scan a cube or practice in 3D to record your first solve offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    recentSolves.take(3).forEach { rec ->
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = cs.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenHistory)
+                                .semantics(mergeDescendants = true) {}
                         ) {
-                            Text(
-                                text = "${rec.moveCount} moves",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = CubeGuideColors.TextPrimary
-                            )
-                            Text(
-                                text = formatDurationCompact(rec.userElapsedMs),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CubeGuideColors.AccentCyan
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "${rec.moveCount} moves • ${formatDurationCompact(rec.userElapsedMs)}",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${dateFmt.format(Date(rec.timestampMs))} • ${rec.mode.title}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    color = cs.surfaceContainerHigh
+                                ) {
+                                    val shortBadge = when (rec.optimality) {
+                                        com.cubeguide.app.solver.OptimalityStatus.PROVEN_OPTIMAL -> "Optimal"
+                                        com.cubeguide.app.solver.OptimalityStatus.SHORTEST_FOUND_NEAR_OPTIMAL -> "Near-Optimal"
+                                        com.cubeguide.app.solver.OptimalityStatus.FAST_PRACTICAL -> "Practical"
+                                    }
+                                    Text(
+                                        text = shortBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cs.primary,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(6.dp))
         }
 
-        // Primary Thumb-Zone CTA Pill (56dp height, #38BDF8 fill, #06131D ink)
-        Button(
-            onClick = onStartScanning,
-            shape = RoundedCornerShape(28.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = CubeGuideColors.AccentCyan,
-                contentColor = CubeGuideColors.AccentCyanInk
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .semantics { contentDescription = "Start Scanning Rubik's Cube" }
+        // Compact Learn + Manual Entry Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.CameraAlt,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "Start Scanning",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        // Interactive 3D Rubik's Cube Simulator button
-        OutlinedButton(
-            onClick = onOpenSimulator,
-            shape = RoundedCornerShape(24.dp),
-            border = BorderStroke(1.dp, CubeGuideColors.AccentCyan.copy(alpha = 0.45f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .semantics { contentDescription = "Open 3D Cube Simulator" }
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.ViewInAr,
-                contentDescription = null,
-                tint = CubeGuideColors.AccentCyan,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "3D Cube Simulator",
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = CubeGuideColors.TextPrimary
-            )
-        }
-
-        Spacer(Modifier.height(4.dp))
-
-        // Secondary quiet action for manual cube entry (dark rooms / no physical cube)
-        TextButton(
-            onClick = onManualInput,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Edit,
-                contentDescription = null,
-                tint = CubeGuideColors.TextSecondary,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Enter cube manually",
-                style = MaterialTheme.typography.bodyMedium,
-                color = CubeGuideColors.TextSecondary
-            )
-        }
-    }
-}
-
-@Composable
-private fun CubeGuideEmblem(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val cx = size.width * 0.5f
-        val cy = size.height * 0.5f
-        val s = minOf(size.width, size.height) * 0.44f
-        // True 30-degree isometric basis vectors
-        val ux = s * 0.8660254f
-        val uy = -s * 0.5f
-        val vx = -ux
-        val vy = uy
-        val wx = 0f
-        val wy = s
-
-        fun iso(a: Float, b: Float, c: Float): Offset =
-            Offset(cx + a * ux + b * vx + c * wx, cy + a * uy + b * vy + c * wy)
-
-        fun drawTile(p0: Offset, p1: Offset, p2: Offset, p3: Offset, color: androidx.compose.ui.graphics.Color) {
-            val tile = Path().apply {
-                moveTo(p0.x, p0.y)
-                lineTo(p1.x, p1.y)
-                lineTo(p2.x, p2.y)
-                lineTo(p3.x, p3.y)
-                close()
+            OutlinedButton(
+                onClick = onOpenLearn,
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.School,
+                    contentDescription = null,
+                    tint = cs.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Learn notation",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            drawPath(tile, color = color)
-        }
-
-        // Dark outer body hexagon
-        val body = Path().apply {
-            val verts = listOf(iso(1f, 1f, 0f), iso(1f, 0f, 0f), iso(1f, 0f, 1f), iso(0f, 0f, 1f), iso(0f, 1f, 1f), iso(0f, 1f, 0f))
-            verts.forEachIndexed { idx, p ->
-                val ex = cx + (p.x - cx) * 1.07f
-                val ey = cy + (p.y - cy) * 1.07f
-                if (idx == 0) moveTo(ex, ey) else lineTo(ex, ey)
-            }
-            close()
-        }
-        drawPath(body, color = CubeGuideColors.Surface1)
-        drawPath(body, color = CubeGuideColors.BorderSubtle, style = Stroke(width = 1.dp.toPx()))
-
-        val step = 1f / 3f
-        val gap = 0.055f
-
-        // 3x3 Top face (9 tiles)
-        for (i in 0..2) {
-            for (j in 0..2) {
-                val a0 = i * step + gap; val a1 = (i + 1) * step - gap
-                val b0 = j * step + gap; val b1 = (j + 1) * step - gap
-                val col = when {
-                    i == 1 && j == 0 -> CubeGuideColors.AccentCyan
-                    i == 2 && j == 1 -> CubeGuideColors.SuccessGreen
-                    else -> CubeGuideColors.TextPrimary
-                }
-                drawTile(iso(a0, b0, 0f), iso(a1, b0, 0f), iso(a1, b1, 0f), iso(a0, b1, 0f), col)
+            OutlinedButton(
+                onClick = onManualInput,
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, cs.outlineVariant),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Edit,
+                    contentDescription = null,
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Manual entry",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
-        // 3x3 Left face (9 tiles)
-        for (i in 0..2) {
-            for (j in 0..2) {
-                val b0 = i * step + gap; val b1 = (i + 1) * step - gap
-                val c0 = j * step + gap; val c1 = (j + 1) * step - gap
-                val col = if (i == 0 && j == 0) CubeGuideColors.SuccessGreen else CubeGuideColors.AccentCyan
-                drawTile(iso(0f, b0, c0), iso(0f, b1, c0), iso(0f, b1, c1), iso(0f, b0, c1), col)
-            }
-        }
-        // 3x3 Right face (9 tiles)
-        for (i in 0..2) {
-            for (j in 0..2) {
-                val a0 = i * step + gap; val a1 = (i + 1) * step - gap
-                val c0 = j * step + gap; val c1 = (j + 1) * step - gap
-                val col = if (i == 0 && j == 1) CubeGuideColors.WarningAmber else CubeGuideColors.ErrorRed
-                drawTile(iso(a0, 0f, c0), iso(a1, 0f, c0), iso(a1, 0f, c1), iso(a0, 0f, c1), col)
-            }
-        }
+
+        Spacer(Modifier.height(6.dp))
     }
 }
 

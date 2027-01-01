@@ -20,6 +20,7 @@ import com.cubeguide.app.system.DeviceCapabilityManager
 import com.cubeguide.app.vision.color.CalibratedColorProfile
 import com.cubeguide.app.vision.hybrid.CubeBboxDetectorConfig
 import com.cubeguide.app.vision.hybrid.OnnxCubeBboxDetector
+import com.cubeguide.app.vision.hybrid.OnnxMobileNetV3FaceDetector
 import com.cubeguide.app.vision.tracking.ArCubeTracker
 import com.cubeguide.app.vision.tracking.CameraIntrinsics
 import com.cubeguide.app.vision.tracking.CubeFaceAnalyzer
@@ -229,8 +230,10 @@ class SimulationAndroidE2ETest {
         assertTrue(NativeSolverBridge.isAvailable())
 
         val onnx = OnnxCubeBboxDetector(ctx)
+        val mbv3 = OnnxMobileNetV3FaceDetector(ctx)
         val tLoad0 = System.nanoTime()
         assertTrue("ONNX model must load", onnx.ensureLoaded())
+        assertTrue("MobileNetV3 keypoint model must load", mbv3.ensureLoaded())
         val onnxInitMs = (System.nanoTime() - tLoad0) / 1_000_000.0
 
         val solverRepo = CubeSolverRepository()
@@ -258,10 +261,11 @@ class SimulationAndroidE2ETest {
             val gtState = CubeState(gtColor54.map { charToCubeColor(it) })
             val views = sess["views"]!!.jsonArray
 
-            // --- A. HYBRID (REAL ONNX + REAL OPENCV + REAL RUST JNI) ---
+            // --- A. HYBRID (REAL STAGE-0 ONNX + STAGE-A MBv3 + STAGE-B OPENCV + COPLANAR LATTICE + RUST JNI) ---
             val analyzer = CubeFaceAnalyzer(
                 autoHoldMs = 80L,
                 orderIndependentMode = true,
+                neuralDetector = mbv3,
                 cubeBboxDetector = onnx
             )
             analyzer.updatePreviewViewport(360, 640)
@@ -383,6 +387,7 @@ class SimulationAndroidE2ETest {
         }
 
         onnx.release()
+        mbv3.release()
 
         hybridFrameMs.sort(); hybridOnnxMs.sort(); rustJniMs.sort(); classicalFrameMs.sort()
         fun p95(a: List<Double>): Double = if (a.isEmpty()) 0.0 else a[((a.size - 1) * 0.95).toInt()]
@@ -533,7 +538,9 @@ class SimulationAndroidE2ETest {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         assertTrue(OpenCvInitializer.ensureInitialized())
         val onnx = OnnxCubeBboxDetector(ctx)
+        val mbv3 = OnnxMobileNetV3FaceDetector(ctx)
         assertTrue(onnx.ensureLoaded())
+        assertTrue(mbv3.ensureLoaded())
         val profile = runtimeProfile()
 
         val seqDirs = seqRoot.listFiles { f -> f.isDirectory }?.sortedBy { it.name } ?: emptyList()
@@ -554,7 +561,7 @@ class SimulationAndroidE2ETest {
             val targetMove = CubeMove.parse(targetMoveStr)!!
             val frames = m["frames"]!!.jsonArray
 
-            val tracker = ArCubeTracker(cubeBboxDetector = onnx)
+            val tracker = ArCubeTracker(neuralDetector = mbv3, cubeBboxDetector = onnx)
             tracker.updatePreviewViewport(360, 640)
             val moveVerifier = MoveVerificationMachine(settleWindowMs = 260L, autoRemapOrientation = false)
             moveVerifier.resetForStep(CubeOrientation.IDENTITY)
@@ -677,6 +684,7 @@ class SimulationAndroidE2ETest {
         }
 
         onnx.release()
+        mbv3.release()
         val out = "[\n${seqResultsJson.joinToString(",\n")}\n]"
         File(outDir(), "android_ar_tracking_results.json").writeText(out)
         Log.i("CubeGuideSimQA", "AR Tracking Sequences complete: seq8_move_verified=$moveVerifiedOnSeq8")

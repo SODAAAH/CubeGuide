@@ -26,13 +26,13 @@
 
 ## Download
 
-Get the latest signed Android APK (`v1.4.0`) from the **[Releases page](https://github.com/SODAAAH/CubeGuide/releases/latest)**:
+Get the latest signed Android APK (`v1.5.0`) from the **[Releases page](https://github.com/SODAAAH/CubeGuide/releases/latest)**:
 
 | File | Best For | Android Support | Size |
 | :--- | :--- | :--- | :---: |
-| **`app-arm64-v8a-release.apk`** *(Recommended)* | Most modern Android phones (64-bit ARM) | Android 5.0–16 (`API 21+`) | `37.37 MB` |
-| `app-armeabi-v7a-release.apk` | Older 32-bit ARM phones | Android 5.0–16 (`API 21+`) | `34.57 MB` |
-| `app-universal-release.apk` | Any Android device or emulator if unsure | Android 5.0–16 (`API 21+`) | `127.99 MB` |
+| **`app-arm64-v8a-release.apk`** *(Recommended)* | Most modern Android phones (64-bit ARM) | Android 5.0–16 (`API 21+`) | `37.43 MB` |
+| `app-armeabi-v7a-release.apk` | Older 32-bit ARM phones | Android 5.0–16 (`API 21+`) | `34.62 MB` |
+| `app-universal-release.apk` | Any Android device or emulator if unsure | Android 5.0–16 (`API 21+`) | `128.05 MB` |
 
 Need help picking or installing an APK? Read [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
@@ -90,7 +90,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/TESTING.md](docs/TESTING.m
 
 ## Honest Scope & Known Limitations
 
-- **Verified offline & on Android 16 emulator**: `v1.4.0` passed `8/8` Rust solver tests, `23/23` ML pipeline tests, `114/114` Android JVM unit tests (including `10/10` end-to-end virtual-camera simulator solves), `10/10` Android 16 emulator instrumented tests (including `5/5` real-APK AI + OpenCV + Rust end-to-end workflows), and signed Release APK launch (`0` crashes). See [SIMULATOR_AND_AI_QA_REPORT.md](SIMULATOR_AND_AI_QA_REPORT.md).
+- **Verified offline & on Android 16 emulator**: `v1.5.0` passed `8/8` Rust solver release tests, `125/125` Android JVM unit tests (including `432` move×orientation AR checks and WCAG contrast checks), `17/17` core Android 16 emulator instrumented tests (`NativeSolver 6/6`, `CubeGuideEndToEndUi 1/1`, `SimulatorAndBundledAi 4/4`, `CategorizedAcceptance 1/1`, `SimulationE2E 5/5`), and `42` redesigned visual QA screenshots (`PASS WITH MINOR NOTES`). See [CubeGuide_UI_Redesign_Report.md](CubeGuide_UI_Redesign_Report.md) and [SIMULATOR_AND_AI_QA_REPORT.md](SIMULATOR_AND_AI_QA_REPORT.md).
 - **Physical handheld testing**: Emulator and virtual-camera tests verify the app logic and bundled AI models, not physical phone autofocus or real-world room lighting. Live handheld re-testing on physical phones remains pending.
 - **Single-camera geometry**: Back-face (`B`) turns and strictly face-on `F` turns cannot be visually distinguished from a single camera angle without tilting the cube or tapping **Next**.
 

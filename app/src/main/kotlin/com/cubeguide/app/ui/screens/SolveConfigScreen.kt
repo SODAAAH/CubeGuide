@@ -224,7 +224,8 @@ fun SolveConfigScreen(
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     CircularProgressIndicator(
-                        color = CubeGuideColors.AccentCyan,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(28.dp)
                     )
@@ -244,9 +245,10 @@ fun SolveConfigScreen(
                         )
                         if (prog != null) {
                             Text(
-                                text = "${prog.elapsedMs} ms • ${prog.probes} positions checked",
+                                text = "${"%.1f".format(prog.elapsedMs / 1000.0)}s • ${"%,d".format(prog.probes)} states",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = CubeGuideColors.AccentCyan
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
                             )
                         }
                     }
@@ -261,14 +263,14 @@ fun SolveConfigScreen(
         } else {
             Button(
                 onClick = onSolveCube,
-                shape = RoundedCornerShape(28.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = CubeGuideColors.AccentCyan,
-                    contentColor = CubeGuideColors.AccentCyanInk
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp)
+                    .height(54.dp)
             ) {
                 Text(
                     text = "Solve Cube",
@@ -290,13 +292,11 @@ private fun SolveModeCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     onClick: () -> Unit
 ) {
+    val cs = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = CubeGuideColors.Surface1,
-        border = BorderStroke(
-            width = if (selected) 2.dp else 1.dp,
-            color = if (selected) CubeGuideColors.AccentCyan else CubeGuideColors.BorderSubtle
-        ),
+        shape = MaterialTheme.shapes.large,
+        color = if (selected) cs.primaryContainer else cs.surfaceContainerLow,
+        border = if (selected) BorderStroke(1.5.dp, cs.primary) else null,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = enabled, onClick = onClick)
@@ -311,14 +311,14 @@ private fun SolveModeCard(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = if (selected) CubeGuideColors.AccentCyan else CubeGuideColors.TextSecondary,
+                        tint = if (selected) cs.primary else cs.onSurfaceVariant,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleLarge,
-                        color = CubeGuideColors.TextPrimary
+                        color = if (selected) cs.onPrimaryContainer else cs.onSurface
                     )
                 }
             }
@@ -326,19 +326,19 @@ private fun SolveModeCard(
             Text(
                 text = badge,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) CubeGuideColors.AccentCyan else CubeGuideColors.TextMuted
+                color = if (selected) cs.primary else cs.onSurfaceVariant
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = headlineMetric,
                 style = MaterialTheme.typography.labelLarge,
-                color = CubeGuideColors.TextPrimary
+                color = if (selected) cs.onPrimaryContainer else cs.onSurface
             )
             Spacer(Modifier.height(4.dp))
             Text(
                 text = description,
                 style = MaterialTheme.typography.bodyMedium,
-                color = CubeGuideColors.TextSecondary
+                color = if (selected) cs.onPrimaryContainer.copy(alpha = 0.88f) else cs.onSurfaceVariant
             )
         }
     }

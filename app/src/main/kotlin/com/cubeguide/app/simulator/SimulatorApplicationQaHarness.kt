@@ -343,7 +343,7 @@ object SimulatorApplicationQaHarness {
             val beforeCount = driver.registeredFacesCount()
             var capturedThisFace = false
             var lastFb: ScanFrameFeedback? = null
-            for (frameIdx in 0 until 10) {
+            for (frameIdx in 0 until 14) {
                 val rendered = VirtualCubeCameraRenderer.renderCubeFrame(
                     cubeState = truthCube,
                     pose = pose,
@@ -562,9 +562,9 @@ object SimulatorApplicationQaHarness {
 
             verifier.resetForStep(CubeOrientation.IDENTITY)
 
-            // On observable non-B, non-F moves: test premature-advance blocking, wrong-move rejection, and visual completion!
+            // On observable non-B, non-F moves: test premature-advance blocking, wrong-move/reversed/skipped rejection, and visual completion!
             val isObservableMove = !instr.isHiddenBackFace && parsedMove.face != Face.F
-            if (isObservableMove && stepIdx < 3) {
+            if (isObservableMove && (stepIdx < 3 || !wrongMoveRejected || !prematureBlocked)) {
                 // 4a. Before executing the move, render S_t and verify MoveVerificationMachine does NOT advance
                 val beforeFrame = VirtualCubeCameraRenderer.renderCubeFrame(
                     cubeState = simCube,
@@ -592,13 +592,26 @@ object SimulatorApplicationQaHarness {
                     )
                 }
 
-                // 4b. On step 0 (or first observable step), intentionally execute a WRONG move (inverse/other face) and verify rejection
+                // 4b. On first observable step where probes apply, test WRONG / REVERSED / SKIPPED move rejection!
                 if (!wrongMoveRejected) {
-                    val wrongMove = if (!parsedMove.isHalfTurn) parsedMove.inverse() else CubeMove(Face.U, 1).takeIf { it.face != parsedMove.face } ?: CubeMove(Face.R, 1)
-                    val wrongCube = simCube.applyMove(wrongMove)
-                    if (wrongCube.faceStickers(Face.F) != simCube.faceStickers(Face.F) &&
-                        wrongCube.faceStickers(Face.F) != simCube.applyMove(parsedMove).faceStickers(Face.F)
-                    ) {
+                    val candidateWrongs = buildList {
+                        // 1. Reversed direction (e.g., R' when R instructed)
+                        if (!parsedMove.isHalfTurn) add(parsedMove.inverse())
+                        // 2. Skipped instruction (executing next move i+1 instead of i)
+                        if (stepIdx + 1 < solution.size) add(solution[stepIdx + 1])
+                        // 3. Wrong face turn (other front-affecting face)
+                        for (wf in listOf(Face.U, Face.R, Face.L, Face.D)) {
+                            if (wf != parsedMove.face) add(CubeMove(wf, 1))
+                        }
+                    }
+                    val targetAfterF = simCube.applyMove(parsedMove).faceStickers(Face.F)
+                    val curF = simCube.faceStickers(Face.F)
+                    val chosenWrong = candidateWrongs.firstOrNull { wm ->
+                        val wf = simCube.applyMove(wm).faceStickers(Face.F)
+                        wf != curF && wf != targetAfterF
+                    }
+                    if (chosenWrong != null) {
+                        val wrongCube = simCube.applyMove(chosenWrong)
                         var sawWrong = false
                         repeat(4) { wTick ->
                             val wf = VirtualCubeCameraRenderer.renderCubeFrame(

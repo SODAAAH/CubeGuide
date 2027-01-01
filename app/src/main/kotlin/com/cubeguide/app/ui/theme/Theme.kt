@@ -1,33 +1,32 @@
 package com.cubeguide.app.ui.theme
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 
-private val CubeGuideDarkScheme = darkColorScheme(
-    primary = CubeGuideColors.AccentCyan,
-    onPrimary = CubeGuideColors.AccentCyanInk,
-    secondary = CubeGuideColors.Surface2,
-    onSecondary = CubeGuideColors.TextPrimary,
-    tertiary = CubeGuideColors.SuccessGreen,
-    onTertiary = CubeGuideColors.AccentCyanInk,
-    background = CubeGuideColors.BgBase,
-    onBackground = CubeGuideColors.TextPrimary,
-    surface = CubeGuideColors.Surface1,
-    onSurface = CubeGuideColors.TextPrimary,
-    surfaceVariant = CubeGuideColors.Surface2,
-    onSurfaceVariant = CubeGuideColors.TextSecondary,
-    outline = CubeGuideColors.BorderInteractive,
-    outlineVariant = CubeGuideColors.BorderSubtle,
-    error = CubeGuideColors.ErrorRed,
-    onError = CubeGuideColors.TextPrimary
-)
+val LocalCubeGuideExtendedColors = staticCompositionLocalOf { CubeGuideDarkExtendedColors }
 
+object CubeGuideTheme {
+    val extendedColors: CubeGuideExtendedColors
+        @Composable get() = LocalCubeGuideExtendedColors.current
+}
+
+/**
+ * CubeGuide's cohesive Material 3 Expressive Dark Theme.
+ * Wallpaper dynamic color is intentionally disabled so the brand cyan AR guidance arrow
+ * maintains high contrast and consistent identity across every Android device.
+ */
 @Composable
 fun CubeGuideTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = CubeGuideDarkScheme,
-        typography = CubeGuideTypography,
-        content = content
-    )
+    CompositionLocalProvider(
+        LocalCubeGuideExtendedColors provides CubeGuideDarkExtendedColors
+    ) {
+        MaterialTheme(
+            colorScheme = CubeGuideDarkColorScheme,
+            typography = CubeGuideTypography,
+            shapes = CubeGuideShapes,
+            content = content
+        )
+    }
 }
