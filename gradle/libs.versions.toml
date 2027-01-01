@@ -13,7 +13,7 @@ coroutines = "1.10.2"
 datastore = "1.1.7"
 junit = "4.13.2"
 kotlin = "2.3.20"
-kotlinxSerialization = "1.8.1"
+kotlinxSerialization = "1.13.0"
 onnxruntime = "1.32.0"
 opencv = "4.12.0"
 
