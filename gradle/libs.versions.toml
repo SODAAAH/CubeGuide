@@ -1,6 +1,6 @@
 [versions]
 androidGradlePlugin = "9.0.1"
-androidxCore = "1.16.0"
+androidxCore = "1.20.0"
 androidxLifecycle = "2.9.1"
 androidxActivity = "1.10.1"
 androidxComposeBom = "2025.05.01"
